@@ -163,6 +163,9 @@ actor SyncEngine {
     }
 
     private func handle(_ fragment: Fragment) async {
+        // Nothing is stored or ACKed until this connection's STATUS has been accepted, so a
+        // reset device can't slip records in ahead of that check.
+        guard unconfirmed == nil, let next = knownNext else { return }
         let id = fragment.recordID
         if id < expected {
             // Our ACK was probably lost. Repeat it once per resent record.
@@ -174,8 +177,7 @@ actor SyncEngine {
         }
         // Beyond the window is garbage or a device ignoring it. Either way it comes again.
         guard id - expected < window, reorder[id] == nil else { return }
-        // Until a STATUS arrives we don't know how far behind we are.
-        if let next = knownNext { knownNext = max(next, id + 1) }
+        knownNext = max(next, id + 1)
 
         let buffered = reassembler.bufferedBytes
         let bytes = reassembler.add(fragment)
