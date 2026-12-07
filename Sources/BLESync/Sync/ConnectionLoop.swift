@@ -15,6 +15,7 @@ struct ConnectionLoop: Sendable {
     /// Returns the event that ended the loop, or nil if it was cancelled.
     mutating func run() async -> SyncEvent? {
         var attempt = 0
+        await engine.discardHeldRecords()
 
         while !Task.isCancelled {
             attempt += 1

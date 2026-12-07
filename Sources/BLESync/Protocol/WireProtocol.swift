@@ -57,8 +57,8 @@ package enum Packet: Equatable, Sendable {
             let index = try r.u8()
             let count = try r.u8()
             guard count > 0, index < count else { throw WireError.invalidField("fragment index") }
-            // The cursor is `id + 1`, so the last id is unusable.
-            guard id < UInt32.max else { throw WireError.invalidField("record id") }
+            // Ids start at 1, and the cursor is `id + 1`, so neither end is usable.
+            guard id > 0, id < UInt32.max else { throw WireError.invalidField("record id") }
             return .fragment(Fragment(recordID: id, index: index, count: count, chunk: r.rest()))
         case 0x11:
             let s = DeviceStatus(bootID: try r.u32(), oldest: try r.u32(), next: try r.u32())

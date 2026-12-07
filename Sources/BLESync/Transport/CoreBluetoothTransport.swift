@@ -115,10 +115,12 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
 extension CoreBluetoothTransport: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         resolvePower()
-        // Turning the radio off doesn't reliably produce disconnect callbacks.
+        // Turning the radio off doesn't reliably produce disconnect callbacks, and a reset
+        // invalidates every CBPeripheral we were holding.
         if central.state != .poweredOn {
             connections.values.forEach { $0.shutdown() }
             connections.removeAll()
+            peripherals.removeAll()
         }
     }
 
@@ -143,6 +145,8 @@ extension CoreBluetoothTransport: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        // A late callback for the previous link must not take down one still being set up.
+        guard connections[peripheral.identifier]?.didConnect == true else { return }
         connections.removeValue(forKey: peripheral.identifier)?.shutdown()
     }
 }
@@ -151,6 +155,7 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
     let incoming: AsyncStream<Data>
     let peripheral: CBPeripheral
     let ready = Waiter()
+    private(set) var didConnect = false
 
     private let sink: AsyncStream<Data>.Continuation
     private let central: CBCentralManager
@@ -180,6 +185,7 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
     }
 
     func discover() {
+        didConnect = true
         peripheral.discoverServices([service])
     }
 

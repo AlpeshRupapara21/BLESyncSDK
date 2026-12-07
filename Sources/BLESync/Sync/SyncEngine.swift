@@ -64,11 +64,16 @@ actor SyncEngine {
         self.lastBootID = journal.lastBootID
     }
 
+    /// Held records stay valid across reconnects, but not across a new `startSync`, which
+    /// may point at another device.
+    func discardHeldRecords() {
+        reorder.removeAll()
+    }
+
     /// Syncs until the link drops, stalls for good, or something fatal happens.
     func run(_ conn: any BLEConnection) async -> SessionEnd {
         connection = conn
         reassembler.reset()
-        reorder.removeAll()
         knownNext = nil
         unconfirmed = nil
         reportedLast = nil
@@ -141,25 +146,40 @@ actor SyncEngine {
         lastBootID = status.bootID
 
         if oldest > expected {
-            let lost = expected...(oldest - 1)
             do {
-                try journal.appendGap(lost)
+                try skip(to: oldest)
             } catch {
                 log.error("journal write failed")
-                fatal = .storageFailure("gap write failed")
+                fatal = .storageFailure("journal write failed")
                 return
             }
-            log.warning("records overwritten on device", ["from": "\(lost.lowerBound)", "to": "\(lost.upperBound)"])
-            emit(.recordsLost(lost))
-            expected = oldest
-            progress += 1
-            reorder = reorder.filter { $0.key >= expected }
             reassembler.discard(below: expected)
+            await send(.ack(through: expected - 1))
         }
 
         knownNext = status.next
         await commitReady()
         reportIfCaughtUp()
+    }
+
+    /// The device no longer has anything below `oldest`. Records already held here are
+    /// still stored; only the ids that never arrived are lost.
+    private func skip(to oldest: UInt32) throws {
+        while expected < oldest {
+            if let record = reorder.removeValue(forKey: expected) {
+                try journal.append(record)
+                expected += 1
+                stats.persisted += 1
+            } else {
+                let held = reorder.keys.filter { $0 > expected && $0 < oldest }.min()
+                let lost = expected...((held ?? oldest) - 1)
+                try journal.appendGap(lost)
+                log.warning("records overwritten on device", ["from": "\(lost.lowerBound)", "to": "\(lost.upperBound)"])
+                emit(.recordsLost(lost))
+                expected = lost.upperBound + 1
+            }
+            progress += 1
+        }
     }
 
     private func handle(_ fragment: Fragment) async {

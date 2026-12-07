@@ -109,6 +109,7 @@ final class SyncTests: SyncTestCase {
         await client!.stop()
 
         XCTAssertEqual(events.lost, [])
+        XCTAssertEqual(client!.lostRanges(), [101...150])
         XCTAssertEqual(try gapsOnDisk(), [101...150])
         XCTAssertIDs(onDisk(), [1...100, 151...170])
     }

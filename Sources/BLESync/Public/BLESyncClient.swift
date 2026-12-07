@@ -111,6 +111,12 @@ public actor BLESyncClient {
         SyncedRecords(journal: journal, afterID: id)
     }
 
+    /// Every id range ever reported lost, oldest first. `events` can be missed; this is read
+    /// from the journal and survives restarts.
+    public nonisolated func lostRanges() -> [ClosedRange<UInt32>] {
+        journal.gaps()
+    }
+
     /// Highest record id accounted for on disk, stored or reported lost. 0 if none.
     public nonisolated var lastSyncedRecordID: UInt32 {
         journal.lastRecordID

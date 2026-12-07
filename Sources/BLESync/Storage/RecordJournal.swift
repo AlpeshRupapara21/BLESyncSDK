@@ -72,7 +72,8 @@ package final class RecordJournal: @unchecked Sendable {
             let fileSize = try h.seekToEnd()
             let reader = JournalReader(handle: h, ownsHandle: false)
             var offset: UInt64 = 0
-            while let found = reader.entry(at: offset, limit: fileSize) {
+            // A read error must fail the open, not pass for a torn tail and truncate.
+            while let found = try reader.entry(at: offset, limit: fileSize) {
                 apply(found.0)
                 offset = found.1
             }
@@ -121,6 +122,19 @@ package final class RecordJournal: @unchecked Sendable {
             return Array(waiters.values)
         }
         pending.forEach { $0.resume(returning: false) }
+    }
+
+    /// Every gap marker on disk, oldest first.
+    package func gaps() -> [ClosedRange<UInt32>] {
+        guard let reader = try? makeReader() else { return [] }
+        let limit = committedSize
+        var offset: UInt64 = 0
+        var gaps: [ClosedRange<UInt32>] = []
+        while let found = try? reader.entry(at: offset, limit: limit) {
+            if case .gap(let range) = found.0 { gaps.append(range) }
+            offset = found.1
+        }
+        return gaps
     }
 
     package func makeReader() throws -> JournalReader {
@@ -230,35 +244,35 @@ package final class JournalReader {
     }
 
     /// Decodes the entry at `offset`, or nil if it's incomplete or corrupt.
-    package func entry(at offset: UInt64, limit: UInt64) -> (RecordJournal.Entry, UInt64)? {
-        guard limit >= offset + 8 else { return nil }
-        do {
+    package func entry(at offset: UInt64, limit: UInt64) throws -> (RecordJournal.Entry, UInt64)? {
+        // FileHandle reads are autoreleased; scanning a big journal would otherwise pile them up.
+        try autoreleasepool {
+            guard limit >= offset + 8 else { return nil }
             try handle.seek(toOffset: offset)
             guard let header = try handle.read(upToCount: 8), header.count == 8 else { return nil }
-            var r = ByteReader(header)
-            let length = try r.u32()
-            let crc = try r.u32()
+            var fields = ByteReader(header)
+            let length = try fields.u32()
+            let crc = try fields.u32()
             guard length > 0, length <= RecordJournal.maxEntrySize,
                   limit >= offset + 8 + UInt64(length) else { return nil }
 
             guard let payload = try handle.read(upToCount: Int(length)),
                   payload.count == Int(length),
-                  CRC32.checksum(payload) == crc else { return nil }
+                  CRC32.checksum(payload) == crc,
+                  let entry = Self.decode(payload) else { return nil }
+            return (entry, offset + 8 + UInt64(length))
+        }
+    }
 
-            var body = ByteReader(payload)
-            let next = offset + 8 + UInt64(length)
-            switch try body.u8() {
-            case 1:
-                return (.record(try RecordCodec.decode(body.rest())), next)
-            case 2:
-                let from = try body.u32()
-                let to = try body.u32()
-                guard from <= to else { return nil }
-                return (.gap(from...to), next)
-            default:
-                return nil
-            }
-        } catch {
+    private static func decode(_ payload: Data) -> RecordJournal.Entry? {
+        var body = ByteReader(payload)
+        switch try? body.u8() {
+        case 1:
+            return (try? RecordCodec.decode(body.rest())).map { .record($0) }
+        case 2:
+            guard let from = try? body.u32(), let to = try? body.u32(), from <= to else { return nil }
+            return .gap(from...to)
+        default:
             return nil
         }
     }
@@ -267,7 +281,7 @@ package final class JournalReader {
     package func entries(from offset: UInt64, limit: UInt64, maxEntries: Int) -> (entries: [RecordJournal.Entry], end: UInt64) {
         var out: [RecordJournal.Entry] = []
         var cursor = offset
-        while out.count < maxEntries, let found = entry(at: cursor, limit: limit) {
+        while out.count < maxEntries, let found = try? entry(at: cursor, limit: limit) {
             out.append(found.0)
             cursor = found.1
         }
