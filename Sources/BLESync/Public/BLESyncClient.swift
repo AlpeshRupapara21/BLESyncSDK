@@ -28,7 +28,11 @@ public actor BLESyncClient {
 
     /// A client that talks to real hardware through CoreBluetooth.
     public init(configuration: SyncConfiguration) throws {
+        #if canImport(CoreBluetooth)
+        try self.init(configuration: configuration, transport: CoreBluetoothTransport(configuration: configuration))
+        #else
         throw SyncError.bluetoothUnavailable
+        #endif
     }
 
     /// Lets tests and the simulator swap the radio out and control time and randomness.
