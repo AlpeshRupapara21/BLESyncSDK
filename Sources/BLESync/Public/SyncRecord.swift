@@ -28,7 +28,7 @@ public struct SyncRecord: Sendable, Hashable {
     }
 }
 
-// Keep payloads out of print()/logs by accident.
+// Keeps payloads out of an accidental print().
 extension SyncRecord: CustomStringConvertible {
     public var description: String {
         "SyncRecord(id: \(id), boot: \(bootID), type: \(type.rawValue), \(payload.count) bytes)"

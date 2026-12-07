@@ -44,7 +44,7 @@ final class SyncTests: SyncTestCase {
         let directory = directory!
         let unsaved = Violations()
         await device.setOnAck { through in
-            if through > 0, !JournalReader.allRecords(in: directory).contains(where: { $0.id == through }) {
+            if through > 0, !recordsOnDisk(in: directory).contains(where: { $0.id == through }) {
                 unsaved.add(through)
             }
         }
@@ -182,7 +182,7 @@ final class SyncTests: SyncTestCase {
             let events = try await start(client, with: device)
             try await events.waitFor(.caughtUp(lastRecordID: 200), timeout: 60)
             await client.stop()
-            return (JournalReader.allRecords(in: configuration.storageDirectory), events.lost)
+            return (recordsOnDisk(in: configuration.storageDirectory), events.lost)
         }
 
         let first = try await run("first")

@@ -1,19 +1,5 @@
 import Foundation
 
-// Wire format (all integers little-endian)
-//
-// Device -> phone (notifications on the data characteristic)
-//   0x10 FRAGMENT  recordID:u32 index:u8 count:u8 chunk:...
-//   0x11 STATUS    bootID:u32 oldest:u32 next:u32
-//
-// Phone -> device (writes on the control characteristic)
-//   0x01 START     from:u32 window:u8
-//   0x02 ACK       through:u32        (cumulative)
-//
-// A record, once reassembled from its fragments:
-//   id:u32 bootID:u32 timestampMs:u64 type:u8 length:u16 payload[length] crc32:u32
-//   crc32 covers everything before it.
-
 package struct Fragment: Equatable, Sendable {
     package var recordID: UInt32
     package var index: UInt8
@@ -135,9 +121,11 @@ package enum Command: Equatable, Sendable {
 }
 
 package enum RecordCodec {
-    static let headerSize = 19 // 4 + 4 + 8 + 1 + 2
+    static let headerSize = 19
 
-    package static func encode(id: UInt32, bootID: UInt32, timestampMillis: UInt64, type: RecordType, payload: Data) -> Data {
+    package static func encode(
+        id: UInt32, bootID: UInt32, timestampMillis: UInt64, type: RecordType, payload: Data
+    ) -> Data {
         var d = Data(capacity: headerSize + payload.count + 4)
         d.appendLE(id)
         d.appendLE(bootID)

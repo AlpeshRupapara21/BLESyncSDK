@@ -7,21 +7,10 @@ package enum JournalError: Error, Equatable {
     case simulatedCrash
 }
 
-/// Append-only, fsync'd log of synced records.
-///
-/// Each entry on disk:
-///
-///     length:u32  crc32:u32  body[length]
-///     body = kind:u8 + (record bytes | gapFrom:u32 gapTo:u32)
-///
-/// The journal is the single source of truth for the sync cursor: the last entry
-/// tells us where to resume, so there's no second "cursor file" that could
-/// disagree with the data after a crash.
-///
-/// If the app dies halfway through a write we end up with a torn tail. On open we
-/// walk the file, stop at the first entry that's short or fails its CRC, and
-/// truncate there. That record was never ACKed (we ACK only after `append`
-/// returns), so the device still has it and will send it again.
+/// Append-only, fsync'd log of records and gap markers, each stored as
+/// `length:u32 crc32:u32 kind:u8 body`. It is also the sync cursor, so there is no second
+/// file to disagree with it after a crash. A torn tail is cut off on open; that record was
+/// never ACKed, so the device sends it again.
 package final class RecordJournal: @unchecked Sendable {
     package enum Entry: Equatable {
         case record(SyncRecord)
@@ -168,8 +157,6 @@ package final class RecordJournal: @unchecked Sendable {
         }
     }
 
-    // MARK: - Private
-
     private func write(kind: UInt8, body: Data, entry: Entry) throws {
         var payload = Data([kind])
         payload.append(body)
@@ -278,7 +265,9 @@ package final class JournalReader {
     }
 
     /// Reads up to `maxEntries` entries starting at `offset`.
-    package func entries(from offset: UInt64, limit: UInt64, maxEntries: Int) -> (entries: [RecordJournal.Entry], end: UInt64) {
+    package func entries(
+        from offset: UInt64, limit: UInt64, maxEntries: Int
+    ) -> (entries: [RecordJournal.Entry], end: UInt64) {
         var out: [RecordJournal.Entry] = []
         var cursor = offset
         while out.count < maxEntries, let found = try? entry(at: cursor, limit: limit) {
@@ -286,18 +275,6 @@ package final class JournalReader {
             cursor = found.1
         }
         return (out, cursor)
-    }
-
-    /// Convenience for tests and tooling: every record currently on disk.
-    package static func allRecords(in directory: URL) -> [SyncRecord] {
-        let url = directory.appendingPathComponent(RecordJournal.fileName)
-        guard let h = try? FileHandle(forReadingFrom: url),
-              let size = try? h.seekToEnd() else { return [] }
-        let reader = JournalReader(handle: h)
-        return reader.entries(from: 0, limit: size, maxEntries: .max).entries.compactMap {
-            if case .record(let r) = $0 { return r }
-            return nil
-        }
     }
 }
 

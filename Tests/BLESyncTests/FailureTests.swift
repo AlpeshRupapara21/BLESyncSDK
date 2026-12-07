@@ -2,7 +2,7 @@ import BLESyncSimulator
 import XCTest
 @testable import BLESync
 
-final class RobustnessTests: SyncTestCase {
+final class FailureTests: SyncTestCase {
     func testCrashDuringWriteIsRecoveredWithoutLossOrDuplicates() async throws {
         let device = await device(records: 50)
         var expected: UInt32 = 50
@@ -74,6 +74,19 @@ final class RobustnessTests: SyncTestCase {
         XCTAssertGreaterThan(stats.malformedPackets, 0)
         XCTAssertEqual(events.all.filter { $0 == .connected }.count, 3)
         XCTAssertEqual(onDisk(), [])
+    }
+
+    func testLinkSlowerThanTheStallTimeoutStillMakesProgress() async throws {
+        let device = await device(records: 5, faults: FaultPlan(packetDelay: 0.05))
+        var configuration = configuration()
+        configuration.stallTimeout = 0.02
+        let client = try client(for: device, configuration)
+        let events = try await start(client, with: device)
+
+        try await events.waitFor(.caughtUp(lastRecordID: 5))
+        await client.stop()
+
+        XCTAssertIDs(onDisk(), [1...5])
     }
 
     func testDeviceWithALowerRecordCounterStopsSync() async throws {

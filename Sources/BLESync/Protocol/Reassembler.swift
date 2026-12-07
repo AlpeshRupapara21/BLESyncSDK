@@ -1,11 +1,7 @@
 import Foundation
 
-/// Collects fragments until a record is complete.
-///
-/// Everything here is bounded: number of half-built records, fragments per record
-/// and bytes per record. When we're over a limit we throw away the record that's
-/// furthest from what we need next. The sync engine will re-request it later, so
-/// dropping is always safe; buffering forever is not.
+/// Collects fragments until a record is complete. Partial records and their size are capped;
+/// anything dropped is simply requested again.
 struct Reassembler {
     struct Limits {
         var maxPartialRecords: Int
@@ -21,7 +17,6 @@ struct Reassembler {
     private let limits: Limits
     private var partials: [UInt32: Partial] = [:]
 
-    /// Diagnostics, used by the tests to prove memory stays bounded.
     private(set) var bufferedBytes = 0
     private(set) var peakPartialRecords = 0
     private(set) var peakBufferedBytes = 0
@@ -44,7 +39,7 @@ struct Reassembler {
 
         if var existing = partials[f.recordID], existing.chunks.count == Int(f.count) {
             let i = Int(f.index)
-            guard existing.chunks[i] == nil else { return nil } // duplicate fragment
+            guard existing.chunks[i] == nil else { return nil }
             guard existing.bytes + f.chunk.count <= limits.maxRecordBytes else {
                 drop(f.recordID)
                 return nil
@@ -63,8 +58,7 @@ struct Reassembler {
             return nil
         }
 
-        // Either a brand new record or the device changed its mind about the
-        // fragment count (e.g. a corrupted header earlier). Start over.
+        // A different fragment count means an earlier header was bad. Start over.
         drop(f.recordID)
         guard makeRoom(for: f.recordID) else { return nil }
 

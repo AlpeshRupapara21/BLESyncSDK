@@ -27,6 +27,7 @@ actor SyncEngine {
     private static let idleTicks = 5
     /// How long fragments that complete nothing can hold off a resend.
     private static let slowTicks = 10
+    private static let maxPatience = 4
 
     private let journal: RecordJournal
     private let config: SyncConfiguration
@@ -46,6 +47,7 @@ actor SyncEngine {
 
     private var progress = 0
     private var inbound = 0
+    private var completed = 0
     private var resendMark = -1
 
     private(set) var stats = SyncStats()
@@ -216,6 +218,7 @@ actor SyncEngine {
         }
 
         reorder[id] = record
+        completed += 1
         stats.peakReorderBuffer = max(stats.peakReorderBuffer, reorder.count)
         await commitReady()
 
@@ -263,6 +266,8 @@ actor SyncEngine {
         let interval = UInt64(max(config.stallTimeout, 0.001) * 1_000_000_000)
         var seen = (progress: progress, inbound: inbound)
         var stalls = 0
+        var quiet = 0
+        var completedAtResend = completed
         var idle = 0
         var slow = 0
 
@@ -273,11 +278,12 @@ actor SyncEngine {
 
             if progress != seen.progress {
                 stalls = 0
+                quiet = 0
                 slow = 0
             } else if inbound != seen.inbound, slow < Self.slowTicks {
                 // A slow record is still arriving; rewinding now would restart it.
                 slow += 1
-                continue
+                quiet = 0
             } else if isCaughtUp {
                 // A live record can be lost without a trace, so look again now and then.
                 stalls = 0
@@ -286,11 +292,17 @@ actor SyncEngine {
                     idle = 0
                     await sendStart()
                 }
+            } else if completed == completedAtResend, quiet + 1 < min(1 << min(stalls, 8), Self.maxPatience) {
+                // Each resend rewinds the device. If the last one delivered nothing, the link
+                // may be slower than `stallTimeout`, and a fixed rate would rewind it forever.
+                quiet += 1
             } else if stalls >= config.maxStallRetries {
                 log.warning("no progress, dropping link", ["retries": "\(stalls)"])
                 await conn.close()
                 return
             } else {
+                quiet = 0
+                completedAtResend = completed
                 stalls += 1
                 stats.resendRequests += 1
                 log.info("stalled, re-requesting", ["from": "\(expected)", "try": "\(stalls)"])

@@ -1,15 +1,9 @@
 import Foundation
 
-/// Records in id order, read straight from the local journal.
+/// Stored records in id order. Pull-based: a page is read from disk only when you ask, so a
+/// slow consumer lags behind on disk instead of buffering in memory.
 ///
-/// This is pull-based: the iterator reads a small page from disk only when you ask
-/// for the next element. A slow consumer just lags behind on disk; it never makes
-/// the SDK buffer records in memory. When it catches up, it suspends until new
-/// records are persisted.
-///
-/// The sequence doesn't end on its own while the client is alive. Break out of the
-/// loop or cancel the task when you're done. It also ends if the journal can no longer
-/// be written or read.
+/// Waits for new records while the client is alive; break out or cancel the task to stop.
 public struct SyncedRecords: AsyncSequence, Sendable {
     public typealias Element = SyncRecord
 

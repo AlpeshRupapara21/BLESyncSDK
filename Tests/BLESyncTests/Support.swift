@@ -48,13 +48,11 @@ class SyncTestCase: XCTestCase {
     }
 
     func onDisk() -> [SyncRecord] {
-        JournalReader.allRecords(in: directory)
+        recordsOnDisk(in: directory)
     }
 
     func gapsOnDisk() throws -> [ClosedRange<UInt32>] {
-        let handle = try FileHandle(forReadingFrom: directory.appendingPathComponent(RecordJournal.fileName))
-        let size = try handle.seekToEnd()
-        return JournalReader(handle: handle).entries(from: 0, limit: size, maxEntries: .max).entries.compactMap {
+        try entriesOnDisk(in: directory).compactMap {
             if case .gap(let range) = $0 { return range }
             return nil
         }
@@ -83,6 +81,20 @@ class SyncTestCase: XCTestCase {
             throw TimedOut()
         }
         return out
+    }
+}
+
+/// Reads the journal file directly, without opening it for writing.
+func entriesOnDisk(in directory: URL) throws -> [RecordJournal.Entry] {
+    let handle = try FileHandle(forReadingFrom: directory.appendingPathComponent(RecordJournal.fileName))
+    let size = try handle.seekToEnd()
+    return JournalReader(handle: handle).entries(from: 0, limit: size, maxEntries: .max).entries
+}
+
+func recordsOnDisk(in directory: URL) -> [SyncRecord] {
+    ((try? entriesOnDisk(in: directory)) ?? []).compactMap {
+        if case .record(let record) = $0 { return record }
+        return nil
     }
 }
 
