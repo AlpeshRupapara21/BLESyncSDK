@@ -4,7 +4,6 @@ package struct SyncStats: Sendable {
     package var duplicatesDropped = 0
     package var malformedPackets = 0
     package var rejectedRecords = 0
-    package var resendRequests = 0
     package var peakReorderBuffer = 0
     package var peakPartialRecords = 0
     package var peakBufferedFragmentBytes = 0
@@ -17,11 +16,6 @@ package struct SyncStats: Sendable {
 /// Anything that doesn't fit is dropped; the watchdog re-requests from `expected` and gives up
 /// on the link if that doesn't help.
 actor SyncEngine {
-    enum SessionEnd {
-        case linkLost(madeProgress: Bool)
-        case fatal(SyncError)
-    }
-
     /// Watchdog ticks between status refreshes while idle.
     private static let idleTicks = 5
     /// How long fragments that complete nothing can hold off a resend.
@@ -65,9 +59,9 @@ actor SyncEngine {
         reorder.removeAll()
     }
 
-    func run(_ conn: any BLEConnection) async -> SessionEnd {
+    func run(_ conn: any BLEConnection) async -> (madeProgress: Bool, fatal: SyncError?) {
         connection = conn
-        reassembler.reset()
+        reassembler.discard(below: .max)
         (knownNext, unconfirmed, reportedLast, fatal, resentAt) = (nil, nil, nil, nil, 0)
         expected = journal.lastRecordID &+ 1
         let resumedAt = expected
@@ -90,9 +84,8 @@ actor SyncEngine {
         }
 
         connection = nil
-        if let fatal { return .fatal(fatal) }
-        log.info("session ended")
-        return .linkLost(madeProgress: expected != resumedAt)
+        if fatal == nil { log.info("session ended") }
+        return (expected != resumedAt, fatal)
     }
 
     private func handle(_ status: DeviceStatus) async {
@@ -248,7 +241,6 @@ actor SyncEngine {
                 quiet = 0
                 completedAtResend = completed
                 stalls += 1
-                stats.resendRequests += 1
                 log.info("stalled, re-requesting", ["from": "\(expected)", "try": "\(stalls)"])
                 await sendStart()
             }
@@ -260,7 +252,6 @@ actor SyncEngine {
     private func requestResend() async {
         guard resentAt != expected else { return }
         resentAt = expected
-        stats.resendRequests += 1
         await sendStart()
     }
 

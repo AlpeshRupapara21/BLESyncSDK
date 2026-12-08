@@ -190,7 +190,7 @@ If the device's `next` or `bootID` goes backwards (factory reset), sync stops wi
 
 - `BLESyncClient` and `SyncEngine` are actors.
 - `RecordJournal` guards its state with a lock. Readers use their own file handles.
-- All CoreBluetooth state lives on one serial queue. Every continuation is resumed once, including on timeout, cancellation, disconnect and radio off.
+- All CoreBluetooth state lives on one serial queue. Every pending wait and write ends once, including on timeout, cancellation, disconnect and radio off.
 - `startSync` twice throws `.alreadySyncing`. `stop()` returns after the session has wound down.
 - The sync task holds no strong reference to the client.
 
@@ -226,7 +226,7 @@ Test numbers are listed under the table.
 | Simulator: fragments and sends | `SimulatedDevice` | 1 |
 | Simulator: disconnect, drop, duplicate, reorder, CRC errors, delay, reboot | `FaultPlan`, `reboot` | 2, 4, 5, 12 |
 | Simulator: circular buffer loss | `bufferCapacity` | 6 |
-| Deterministic tests with seed, timing, randomness, I/O | injected seed and sleep, per-test directory, `crashAfterBytes` | 7, 13 |
+| Deterministic tests with seed, timing, randomness, I/O | injected seed and sleep, per-test directory, `crashNextWrite` | 7, 13 |
 | Recovery after disconnect and reboot | `ConnectionLoop`, `SyncEngine` | 4, 5 |
 | Crash during write | `RecordJournal` tail truncation | 7, U7 |
 | Malformed data does not crash or hang | `ByteReader`, `Packet.decode`, watchdog | 10, U3, U5 |
@@ -262,16 +262,16 @@ Unit tests: U1 CRC reference vector, U2 record round trip and rejection, U3 malf
 From `swift test` on an Apple silicon Mac, Swift 6.3.3, Xcode 26.6 (package built in Swift 5 mode):
 
 ```
-Executed 43 tests, with 0 failures (0 unexpected) in 22.499 (22.514) seconds
+Executed 43 tests, with 0 failures (0 unexpected) in 21.375 (21.390) seconds
 ```
 
 | Suite | Tests | Failures | Time |
 | --- | --- | --- | --- |
 | EngineTests | 3 | 0 | 0.009 s |
-| FailureTests | 13 | 0 | 7.993 s |
-| JournalTests | 7 | 0 | 0.061 s |
-| ProtocolTests | 9 | 0 | 0.348 s |
-| SyncTests | 11 | 0 | 14.088 s |
+| FailureTests | 13 | 0 | 7.315 s |
+| JournalTests | 7 | 0 | 0.055 s |
+| ProtocolTests | 9 | 0 | 0.365 s |
+| SyncTests | 11 | 0 | 13.632 s |
 
 Also checked: five consecutive runs green, `swift test --sanitize=thread` with no reports, `swift build` with no warnings, and the iOS device build.
 
@@ -281,22 +281,21 @@ Also checked: five consecutive runs green, `swift test --sanitize=thread` with n
 synced             300
 lost               none
 duplicates dropped 216
-resends            49
-elapsed            3.53 s
+elapsed            3.47 s
 ```
 
-Counts and timing in the demo vary a little between runs, since resends depend on the clock.
+The duplicate count and timing vary a little between runs, since resends depend on the clock.
 
 ## Size
 
 | Target | Lines | Without blanks and comments |
 | --- | --- | --- |
-| `BLESync` | 1,513 | 1,171 |
+| `BLESync` | 1,436 | 1,100 |
 | `BLESyncSimulator` | 326 | 265 |
-| `blesync-demo` | 105 | 91 |
+| `blesync-demo` | 104 | 90 |
 | Tests | 1,019 | 857 |
 
-The `BLESync` release object files total 1,358,520 bytes on arm64 macOS, 157,648 of it machine code.
+The `BLESync` release object files total 1,322,336 bytes on arm64 macOS, 155,032 of it machine code.
 
 ## Limitations and future work
 

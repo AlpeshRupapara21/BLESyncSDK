@@ -2,7 +2,7 @@ import Foundation
 
 /// Opaque handle for a wearable. Wraps the platform identifier without exposing it
 /// in logs.
-public struct DeviceID: Sendable, Hashable, Codable {
+public struct DeviceID: Sendable, Hashable, Codable, CustomStringConvertible {
     package let uuid: UUID
 
     package init(_ uuid: UUID) {
@@ -18,16 +18,12 @@ public struct DeviceID: Sendable, Hashable, Codable {
     /// A string you can persist to reconnect later.
     public var storedValue: String { uuid.uuidString }
 
-    /// Short non-reversible tag used in logs, e.g. `dev#9c1f`.
-    var redacted: String {
+    /// Short non-reversible tag, e.g. `dev#9c1f`. Printing or logging an id gives only this.
+    public var description: String {
         // FNV-1a, good enough to tell devices apart in a log without leaking the id.
         let hash = uuid.uuidString.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
         return "dev#" + String(hash & 0xFFFF, radix: 16)
     }
-}
-
-extension DeviceID: CustomStringConvertible {
-    public var description: String { redacted }
 }
 
 public struct DiscoveredDevice: Sendable, Hashable, Identifiable {

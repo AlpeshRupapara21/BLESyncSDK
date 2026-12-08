@@ -14,7 +14,7 @@ final class FailureTests: SyncTestCase {
             await client!.stop()
 
             let journal = await client!.journal
-            journal.crashAfterBytes = written
+            journal.crashNextWrite(after: written)
             await device.generate(count: 40)
             try await client!.startSync(with: device.id)
             try await events.waitFor(.failed(.storageFailure("journal write failed")))

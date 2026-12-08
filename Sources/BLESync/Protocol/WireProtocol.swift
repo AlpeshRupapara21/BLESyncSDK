@@ -32,29 +32,22 @@ package enum Packet: Equatable {
             let id: UInt32 = try r.int()
             let index: UInt8 = try r.int()
             let count: UInt8 = try r.int()
-            guard index < count else { throw WireError.invalidField("fragment index") }
             // Ids start at 1, and the cursor is `id + 1`, so neither end is usable.
-            guard id > 0, id < UInt32.max else { throw WireError.invalidField("record id") }
+            guard index < count, id > 0, id < UInt32.max else { throw WireError() }
             return .fragment(Fragment(recordID: id, index: index, count: count, chunk: r.rest()))
         case 0x11:
             let status = DeviceStatus(bootID: try r.int(), oldest: try r.int(), next: try r.int())
-            guard status.oldest <= status.next, r.remaining == 0 else { throw WireError.invalidField("status") }
+            guard status.oldest <= status.next, r.remaining == 0 else { throw WireError() }
             return .status(status)
         default:
-            throw WireError.invalidField("type")
+            throw WireError()
         }
     }
 
     package func encode() -> Data {
         switch self {
-        case .fragment(let f):
-            var data = Data([0x10])
-            data.appendLE(f.recordID)
-            return data + [f.index, f.count] + f.chunk
-        case .status(let s):
-            var data = Data([0x11])
-            [s.bootID, s.oldest, s.next].forEach { data.appendLE($0) }
-            return data
+        case .fragment(let f): Data(tag: 0x10, f.recordID) + [f.index, f.count] + f.chunk
+        case .status(let s): Data(tag: 0x11, s.bootID, s.oldest, s.next)
         }
     }
 
@@ -77,26 +70,19 @@ package enum Command: Equatable {
 
     func encode() -> Data {
         switch self {
-        case let .start(from, window):
-            var data = Data([0x01])
-            data.appendLE(from)
-            return data + [window]
-        case let .ack(through):
-            var data = Data([0x02])
-            data.appendLE(through)
-            return data
+        case let .start(from, window): Data(tag: 0x01, from) + [window]
+        case let .ack(through): Data(tag: 0x02, through)
         }
     }
 
     package static func decode(_ data: Data) throws -> Command {
         var r = ByteReader(data)
-        let command: Command
-        switch try r.int() as UInt8 {
-        case 0x01: command = .start(from: try r.int(), window: try r.int())
-        case 0x02: command = .ack(through: try r.int())
-        default: throw WireError.invalidField("type")
+        let command: Command = switch try r.int() as UInt8 {
+        case 0x01: .start(from: try r.int(), window: try r.int())
+        case 0x02: .ack(through: try r.int())
+        default: throw WireError()
         }
-        guard r.remaining == 0 else { throw WireError.invalidField("trailing bytes") }
+        guard r.remaining == 0 else { throw WireError() }
         return command
     }
 }
@@ -130,11 +116,10 @@ package enum RecordCodec {
         let timestamp: UInt64 = try r.int()
         let type = RecordType(rawValue: try r.int())
         let length = Int(try r.int() as UInt16)
-        guard length <= maxPayload else { throw WireError.invalidField("payload length") }
+        guard length <= maxPayload else { throw WireError() }
         let payload = try r.bytes(length)
         let crc: UInt32 = try r.int()
-        guard r.remaining == 0 else { throw WireError.invalidField("trailing bytes") }
-        guard CRC32.checksum(data.prefix(headerSize + length)) == crc else { throw WireError.invalidField("crc") }
+        guard r.remaining == 0, CRC32.checksum(data.prefix(headerSize + length)) == crc else { throw WireError() }
         return SyncRecord(id: id, bootID: bootID, timestampMillis: timestamp, type: type, payload: payload, crc: crc)
     }
 }

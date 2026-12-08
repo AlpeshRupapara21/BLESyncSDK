@@ -76,9 +76,7 @@ public actor BLESyncClient {
             log.warning("recovered from interrupted write", ["droppedBytes": "\(journal.recoveredTornBytes)"])
         }
 
-        var sink: AsyncStream<SyncEvent>.Continuation!
-        events = AsyncStream(SyncEvent.self, bufferingPolicy: .bufferingNewest(64)) { sink = $0 }
-        eventSink = sink
+        (events, eventSink) = AsyncStream.makeStream(of: SyncEvent.self, bufferingPolicy: .bufferingNewest(64))
         self.config = configuration
         self.transport = transport
         self.journal = journal
@@ -103,12 +101,11 @@ public actor BLESyncClient {
     /// whenever the link drops. Returns immediately; watch `events`.
     public func startSync(with device: DeviceID) throws {
         guard syncTask == nil else { throw SyncError.alreadySyncing }
-        log.info("sync starting", ["device": device.redacted])
+        log.info("sync starting", ["device": "\(device)"])
 
-        let sink = eventSink
         var loop = ConnectionLoop(
             device: device, transport: transport, engine: engine, policy: config.reconnect,
-            log: log, sleep: sleep, emit: { sink.yield($0) }, rng: SeededGenerator(seed: rng.next())
+            log: log, sleep: sleep, emit: { [eventSink] in eventSink.yield($0) }, rng: SeededGenerator(seed: rng.next())
         )
         syncTask = Task { [weak self] in
             let last = await loop.run()

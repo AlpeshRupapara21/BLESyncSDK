@@ -24,21 +24,19 @@ struct ConnectionLoop: Sendable {
             do {
                 let conn = try await transport.connect(to: device)
                 emit(.connected)
-                log.info("connected", ["device": device.redacted, "attempt": "\(attempt)"])
+                log.info("connected", ["device": "\(device)", "attempt": "\(attempt)"])
 
-                let end = await engine.run(conn)
+                let (madeProgress, fatal) = await engine.run(conn)
                 await conn.close()
                 emit(.disconnected)
 
-                switch end {
-                case .fatal(let error):
-                    log.error("sync stopped on fatal error", ["error": "\(error)"])
-                    return .failed(error)
-                case .linkLost(let progressed):
-                    // A session that achieved nothing keeps growing the backoff, so a
-                    // flapping link doesn't turn into a tight loop.
-                    if progressed { attempt = 0 }
+                if let fatal {
+                    log.error("sync stopped on fatal error", ["error": "\(fatal)"])
+                    return .failed(fatal)
                 }
+                // A session that achieved nothing keeps growing the backoff, so a flapping
+                // link doesn't turn into a tight loop.
+                if madeProgress { attempt = 0 }
             } catch {
                 log.warning("connect failed", ["attempt": "\(attempt)"])
             }

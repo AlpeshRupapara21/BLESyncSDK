@@ -68,11 +68,6 @@ struct Reassembler {
         partials.keys.filter { $0 < id }.forEach { drop($0) }
     }
 
-    mutating func reset() {
-        partials.removeAll()
-        bufferedBytes = 0
-    }
-
     private mutating func drop(_ id: UInt32) {
         bufferedBytes -= partials.removeValue(forKey: id)?.bytes ?? 0
     }

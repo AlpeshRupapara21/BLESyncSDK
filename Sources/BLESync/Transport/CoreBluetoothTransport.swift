@@ -2,6 +2,8 @@
 import Foundation
 
 private typealias GATT = (service: CBUUID, data: CBUUID, control: CBUUID)
+/// Something to wait for. The first `finish` wins and later ones do nothing.
+private typealias Signal = AsyncThrowingStream<Void, Error>
 
 /// All CoreBluetooth state, here and in the connection, is touched only on `queue`.
 final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable {
@@ -13,7 +15,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
     /// Lazy so the Bluetooth permission prompt waits until the app actually asks for something.
     private lazy var central = CBCentralManager(delegate: self, queue: queue)
 
-    private var powerWaiters: [Waiter] = []
+    private var powerWaiters: [Signal.Continuation] = []
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var found: [UUID: DiscoveredDevice] = [:]
     private var scans = 0
@@ -52,13 +54,15 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
             connections[device.uuid]?.shutdown()
             let connection = CoreBluetoothConnection(peripheral: known, central: central, queue: queue, gatt: gatt)
             connections[device.uuid] = connection
+            central.connect(known)
+            queue.asyncAfter(deadline: .now() + Self.connectTimeout) { [ready = connection.ready.continuation] in
+                ready.finish(throwing: SyncError.connectionFailed)
+            }
             return connection
         }
 
         do {
-            try await wait(for: connection.ready, timeout: Self.connectTimeout) { [self] in
-                central.connect(connection.peripheral)
-            }
+            try await wait(for: connection.ready.stream)
         } catch {
             queue.sync { connection.shutdown() }
             throw error
@@ -67,32 +71,18 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
     }
 
     private func poweredOn() async throws {
-        let waiter = Waiter()
-        try await wait(for: waiter) { [self] in
+        let (stream, waiter) = Signal.makeStream()
+        queue.async { [self] in
             powerWaiters.append(waiter)
             resolvePower()
         }
+        try await wait(for: stream)
     }
 
-    /// Runs `start` on the queue and suspends until something resumes `waiter`. A timeout
-    /// and task cancellation count too; the first one wins.
-    private func wait(for waiter: Waiter, timeout: TimeInterval? = nil, start: @escaping @Sendable () -> Void)
-        async throws {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                queue.async { [self] in
-                    guard waiter.attach(continuation) else { return }
-                    if let timeout {
-                        queue.asyncAfter(deadline: .now() + timeout) {
-                            waiter.resume(throwing: SyncError.connectionFailed)
-                        }
-                    }
-                    start()
-                }
-            }
-        } onCancel: {
-            queue.async { waiter.resume(throwing: CancellationError()) }
-        }
+    private func wait(for signal: Signal) async throws {
+        for try await _ in signal {}
+        // A cancelled stream just ends, which would otherwise read as success.
+        try Task.checkCancellation()
     }
 
     private func resolvePower() {
@@ -102,7 +92,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
         case .poweredOff, .unauthorized, .unsupported: error = .bluetoothUnavailable
         default: return
         }
-        powerWaiters.forEach { $0.resume(throwing: error) }
+        powerWaiters.forEach { $0.finish(throwing: error) }
         powerWaiters.removeAll()
     }
 }
@@ -146,8 +136,8 @@ extension CoreBluetoothTransport: CBCentralManagerDelegate {
 
 private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripheralDelegate, @unchecked Sendable {
     let incoming: AsyncStream<Data>
-    let peripheral: CBPeripheral
-    let ready = Waiter()
+    private let peripheral: CBPeripheral
+    let ready = Signal.makeStream()
     private(set) var didConnect = false
 
     private let sink: AsyncStream<Data>.Continuation
@@ -159,9 +149,7 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
     private var isClosed = false
 
     init(peripheral: CBPeripheral, central: CBCentralManager, queue: DispatchQueue, gatt: GATT) {
-        var sink: AsyncStream<Data>.Continuation!
-        incoming = AsyncStream(Data.self, bufferingPolicy: .bufferingOldest(256)) { sink = $0 }
-        self.sink = sink
+        (incoming, sink) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingOldest(256))
         self.peripheral = peripheral
         self.central = central
         self.queue = queue
@@ -195,7 +183,7 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
         guard !isClosed else { return }
         isClosed = true
         sink.finish()
-        ready.resume(throwing: SyncError.connectionFailed)
+        ready.continuation.finish(throwing: SyncError.connectionFailed)
         writes.forEach { $0.resume(throwing: SyncError.notConnected) }
         writes.removeAll()
         peripheral.delegate = nil
@@ -219,7 +207,7 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, characteristic.isNotifying else { return shutdown() }
-        ready.resume(throwing: nil)
+        ready.continuation.finish()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -234,29 +222,5 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
 
     func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
         if invalidatedServices.contains(where: { $0.uuid == gatt.service }) { shutdown() }
-    }
-}
-
-/// A continuation that several callbacks may race to resume. Queue-confined.
-private final class Waiter: @unchecked Sendable {
-    private var continuation: CheckedContinuation<Void, Error>?
-    private var result: Result<Void, Error>?
-
-    /// False if it was resumed before the continuation existed.
-    func attach(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
-        if let result {
-            continuation.resume(with: result)
-            return false
-        }
-        self.continuation = continuation
-        return true
-    }
-
-    func resume(throwing error: Error?) {
-        guard result == nil else { return }
-        let outcome: Result<Void, Error> = error.map { .failure($0) } ?? .success(())
-        result = outcome
-        continuation?.resume(with: outcome)
-        continuation = nil
     }
 }

@@ -1,9 +1,6 @@
 import Foundation
 
-enum WireError: Error {
-    case truncated
-    case invalidField(String)
-}
+struct WireError: Error {}
 
 /// Little-endian reader that never traps on short input.
 struct ByteReader {
@@ -20,7 +17,7 @@ struct ByteReader {
     }
 
     mutating func bytes(_ count: Int) throws -> Data {
-        guard count >= 0, data.count >= count else { throw WireError.truncated }
+        guard count >= 0, data.count >= count else { throw WireError() }
         defer { data = data.dropFirst(count) }
         return Data(data.prefix(count))
     }
@@ -32,6 +29,12 @@ struct ByteReader {
 }
 
 extension Data {
+    /// A tag byte followed by little-endian words, the shape of most messages here.
+    init(tag: UInt8, _ words: UInt32...) {
+        self.init([tag])
+        words.forEach { appendLE($0) }
+    }
+
     mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
         Swift.withUnsafeBytes(of: value.littleEndian) { append(contentsOf: $0) }
     }

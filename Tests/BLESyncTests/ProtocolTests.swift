@@ -139,7 +139,7 @@ final class ProtocolTests: XCTestCase {
 
     private func fragment(_ packet: Data) throws -> Fragment {
         guard case .fragment(let fragment) = try Packet.decode(packet) else {
-            throw WireError.invalidField("not a fragment")
+            throw WireError()
         }
         return fragment
     }

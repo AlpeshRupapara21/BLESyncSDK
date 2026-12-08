@@ -99,7 +99,6 @@ print("""
 synced             \(synced)
 lost               \(ranges.isEmpty ? "none" : ranges)
 duplicates dropped \(stats.duplicatesDropped)
-resends            \(stats.resendRequests)
 elapsed            \(String(format: "%.2f s", Date().timeIntervalSince(started)))
 """)
 exit(0)

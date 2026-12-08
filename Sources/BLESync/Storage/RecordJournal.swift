@@ -15,7 +15,6 @@ final class RecordJournal: @unchecked Sendable {
     private typealias Waiter = CheckedContinuation<Bool, Never>
 
     static let fileName = "records.journal"
-    static let maxEntrySize: UInt32 = 1 << 20
 
     private let url: URL
     private let lock = NSLock()
@@ -25,12 +24,7 @@ final class RecordJournal: @unchecked Sendable {
     private var bootID: UInt32?
     private var waiters: [UUID: Waiter] = [:]
 
-    /// Test hook: the next append writes only this many bytes, then "crashes".
-    var crashAfterBytes: Int? {
-        get { lock.sync { _crashAfterBytes } }
-        set { lock.sync { _crashAfterBytes = newValue } }
-    }
-    private var _crashAfterBytes: Int?
+    private var crashAfterBytes: Int?
 
     private(set) var recoveredTornBytes: UInt64 = 0
 
@@ -64,6 +58,11 @@ final class RecordJournal: @unchecked Sendable {
         handle = writer
     }
 
+    /// Test hook: the next append writes only this many bytes, then "crashes".
+    func crashNextWrite(after bytes: Int) {
+        lock.sync { crashAfterBytes = bytes }
+    }
+
     /// Highest record id covered by the journal (records and gaps). 0 = empty.
     var lastRecordID: UInt32 { lock.sync { cursor } }
     var lastBootID: UInt32? { lock.sync { bootID } }
@@ -71,19 +70,18 @@ final class RecordJournal: @unchecked Sendable {
 
     /// Durably appends the record. When this returns, the record survives a crash.
     func append(_ record: SyncRecord) throws {
-        try write(.record(record), kind: 1, body: RecordCodec.encode(record))
+        try write(.record(record), payload: Data([1]) + RecordCodec.encode(record))
     }
 
     /// Remembers that a range of ids is gone for good, so it isn't reported again after a restart.
     func appendGap(_ range: ClosedRange<UInt32>) throws {
-        var body = Data()
-        [range.lowerBound, range.upperBound].forEach { body.appendLE($0) }
-        try write(.gap(range), kind: 2, body: body)
+        try write(.gap(range), payload: Data(tag: 2, range.lowerBound, range.upperBound))
     }
 
     func close() {
         let woken = lock.sync {
-            shut()
+            try? handle?.close()
+            handle = nil
             return takeWaiters()
         }
         woken.forEach { $0.resume(returning: false) }
@@ -123,38 +121,34 @@ final class RecordJournal: @unchecked Sendable {
         }
     }
 
-    private func write(_ entry: Entry, kind: UInt8, body: Data) throws {
-        let payload = Data([kind]) + body
+    private func write(_ entry: Entry, payload: Data) throws {
         var bytes = Data()
         bytes.appendLE(UInt32(payload.count))
         bytes.appendLE(CRC32.checksum(payload))
         bytes.append(payload)
 
-        let (woken, crashed) = try lock.sync { () -> ([Waiter], Bool) in
+        let woken = try lock.sync { () -> [Waiter]? in
             guard let handle else { throw JournalClosed() }
             // Always write at the committed end, so a previously failed partial write gets
             // overwritten instead of corrupting the log.
             try handle.seek(toOffset: size)
-            if let torn = _crashAfterBytes {
-                _crashAfterBytes = nil
+            if let torn = crashAfterBytes {
+                crashAfterBytes = nil
                 try handle.write(contentsOf: bytes.prefix(torn))
                 try handle.synchronize()
-                shut()
-                return (takeWaiters(), true)
+                return nil
             }
             try handle.write(contentsOf: bytes)
             try handle.synchronize()
             size += UInt64(bytes.count)
             apply(entry)
-            return (takeWaiters(), false)
+            return takeWaiters()
         }
-        woken.forEach { $0.resume(returning: !crashed) }
-        if crashed { throw JournalClosed() }
-    }
-
-    private func shut() {
-        try? handle?.close()
-        handle = nil
+        guard let woken else {
+            close()
+            throw JournalClosed()
+        }
+        woken.forEach { $0.resume(returning: true) }
     }
 
     /// Call with the lock held, resume after releasing it: the cancellation handler takes the
@@ -196,7 +190,7 @@ final class JournalReader {
             let length: UInt32 = try fields.int()
             let crc: UInt32 = try fields.int()
             let end = offset + 8 + UInt64(length)
-            guard length > 0, length <= RecordJournal.maxEntrySize, limit >= end,
+            guard length > 0, length <= 1 << 20, limit >= end,
                   let payload = try handle.read(upToCount: Int(length)), payload.count == Int(length),
                   CRC32.checksum(payload) == crc,
                   let entry = Self.decode(payload)
