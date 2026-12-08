@@ -1,3 +1,4 @@
+import BLESyncSimulator
 import XCTest
 @testable import BLESync
 
@@ -80,6 +81,20 @@ final class EngineTests: SyncTestCase {
         _ = await session.value
     }
 
+    func testFirmwareWithFewRecordsInFlightDoesNotWaitForTheStallTimeout() async throws {
+        var configuration = configuration()
+        configuration.stallTimeout = 2
+        let device = await device(records: 100)
+        let transport = CappedWindowTransport(base: SimulatedTransport(device: device), window: 4)
+        let client = try BLESyncClient(configuration: configuration, transport: transport)
+        let events = try await start(client, with: device)
+
+        try await events.waitFor(.caughtUp(lastRecordID: 100), timeout: 5)
+
+        await client.stop()
+        XCTAssertIDs(onDisk(), [1...100])
+    }
+
     func testBackoffKeepsGrowingWhenTheLinkDropsRightAfterEveryStatus() async throws {
         var configuration = configuration()
         configuration.reconnect.initialDelay = 1
@@ -144,6 +159,37 @@ private final class ScriptedLink: BLEConnection, @unchecked Sendable {
     }
 
     func close() async { sink.finish() }
+}
+
+/// Firmware that keeps at most `window` records in flight, whatever START asks for.
+private struct CappedWindowTransport: BLETransport {
+    let base: SimulatedTransport
+    let window: UInt8
+
+    func discover(timeout: TimeInterval) async throws -> [DiscoveredDevice] { [] }
+
+    func connect(to device: DeviceID) async throws -> any BLEConnection {
+        CappedWindowLink(base: try await base.connect(to: device), window: window)
+    }
+}
+
+private final class CappedWindowLink: BLEConnection {
+    private let base: any BLEConnection
+    private let window: UInt8
+
+    init(base: any BLEConnection, window: UInt8) {
+        self.base = base
+        self.window = window
+    }
+
+    var incoming: AsyncStream<Data> { base.incoming }
+
+    func send(_ data: Data) async throws {
+        guard case .start(let from, _) = try Command.decode(data) else { return try await base.send(data) }
+        try await base.send(Command.start(from: from, window: window).encode())
+    }
+
+    func close() async { await base.close() }
 }
 
 /// Every connection delivers one STATUS and drops.

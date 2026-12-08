@@ -154,7 +154,7 @@ On START the device replies with STATUS, then streams from `max(from, oldest)` w
 - **Window.** The device keeps at most `window` (default 16) records in flight.
 - **Reorder buffer.** Records ahead of the cursor, within the window, are held until the gap fills. They are kept across reconnects.
 - **Cumulative ACK.** After storing a contiguous run, one `ACK(last)` is sent. A resent record below the cursor repeats the ACK, which covers a lost ACK.
-- **Batching.** While the device has more to send, the phone holds up to half a window of records, then stores them together. A smaller batch is stored when it completes what the device reported, when the link drops, or after one `stallTimeout`. Records produced while already caught up are stored one at a time. Firmware that keeps fewer than `window / 2` records in flight would wait a `stallTimeout` per batch, so lower `window` to match it.
+- **Batching.** While the device has more to send, the phone holds up to half a window of records, then stores them together. A smaller batch is stored 50 ms after its first record, or sooner when it completes what the device reported or the link drops. The stall watchdog stores it too, as a backstop. Records produced while already caught up are stored one at a time. A slow link, or firmware with fewer than `window / 2` records in flight, gets smaller batches and more fsyncs.
 - **Go-back-N.** To recover, the phone sends `START(cursor)` and the device rewinds. This happens on a CRC failure, when everything in the window except the next record has arrived, or on a stall.
 - **Stall watchdog.** No progress for `stallTimeout` (3 s) triggers a resend. A resend that delivers no record doubles the wait before the next one, up to 4 timeouts, so a slow link is not rewound over and over. After `maxStallRetries` (4) the link is dropped, about 45 s when nothing arrives. While caught up it re-sends START every 5 timeouts, in case a live record was lost.
 - **Backoff.** Reconnect delay doubles from 0.5 s to 30 s with 20% jitter. It resets only after a session that stored a record or a gap marker, so a link that connects and drops keeps backing off. This also applies when the device has nothing new. `maxAttempts` is unlimited by default; if you set it, such sessions count toward it.
@@ -257,23 +257,23 @@ Integration tests:
 17. `testLinkSlowerThanTheStallTimeoutStillMakesProgress`
 18. `testBackoffKeepsGrowingWhenTheLinkDropsRightAfterEveryStatus`
 
-Unit tests: U1 CRC reference vector, U2 record round trip and rejection, U3 malformed input, U4 reassembler, U5 20,000-iteration fuzz, U6 backoff, U7 journal, U8 engine fed an exact packet sequence (held records survive an overwrite, a burst shares fsyncs, a part batch is still stored).
+Unit tests: U1 CRC reference vector, U2 record round trip and rejection, U3 malformed input, U4 reassembler, U5 20,000-iteration fuzz, U6 backoff, U7 journal, U8 engine fed an exact packet sequence (held records survive an overwrite, a burst shares fsyncs, a part batch is still stored and does not wait for the stall timeout).
 
 ## Test results
 
 From `swift test` on an Apple silicon Mac, Swift 6.3.3, Xcode 26.6 (package built in Swift 5 mode):
 
 ```
-Executed 47 tests, with 0 failures (0 unexpected) in 18.091 (18.107) seconds
+Executed 48 tests, with 0 failures (0 unexpected) in 19.857 (19.873) seconds
 ```
 
 | Suite | Tests | Failures | Time |
 | --- | --- | --- | --- |
-| EngineTests | 6 | 0 | 0.074 s |
-| FailureTests | 13 | 0 | 7.656 s |
-| JournalTests | 8 | 0 | 0.053 s |
-| ProtocolTests | 9 | 0 | 0.369 s |
-| SyncTests | 11 | 0 | 9.939 s |
+| EngineTests | 7 | 0 | 1.356 s |
+| FailureTests | 13 | 0 | 8.170 s |
+| JournalTests | 8 | 0 | 0.047 s |
+| ProtocolTests | 9 | 0 | 0.357 s |
+| SyncTests | 11 | 0 | 9.927 s |
 
 Also checked: five consecutive runs green, `swift test --sanitize=thread` with no reports, `swift build` with no warnings, and the iOS device build.
 
@@ -282,8 +282,8 @@ Also checked: five consecutive runs green, `swift test --sanitize=thread` with n
 ```
 synced             300
 lost               none
-duplicates dropped 188
-elapsed            3.12 s
+duplicates dropped 187
+elapsed            3.00 s
 ```
 
 The duplicate count and timing vary a little between runs, since resends depend on the clock.
@@ -292,12 +292,12 @@ The duplicate count and timing vary a little between runs, since resends depend 
 
 | Target | Lines | Without blanks and comments |
 | --- | --- | --- |
-| `BLESync` | 1,454 | 1,112 |
+| `BLESync` | 1,479 | 1,131 |
 | `BLESyncSimulator` | 326 | 265 |
 | `blesync-demo` | 104 | 90 |
-| Tests | 1,080 | 904 |
+| Tests | 1,126 | 938 |
 
-The `BLESync` release object files total 1,321,760 bytes on arm64 macOS, 153,728 of it machine code.
+The `BLESync` release object files total 1,331,480 bytes on arm64 macOS, 155,260 of it machine code.
 
 ## Limitations and future work
 

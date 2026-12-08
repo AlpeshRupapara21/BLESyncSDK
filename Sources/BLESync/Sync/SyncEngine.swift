@@ -20,6 +20,8 @@ actor SyncEngine {
     private static let idleTicks = 5
     /// How long fragments that complete nothing can hold off a resend.
     private static let slowTicks = 10
+    /// The longest a part batch waits for more records.
+    private static let batchDelay: UInt64 = 50_000_000
 
     private let journal: RecordJournal
     private let config: SyncConfiguration
@@ -28,6 +30,7 @@ actor SyncEngine {
     private let emit: @Sendable (SyncEvent) -> Void
 
     private var connection: (any BLEConnection)?
+    private var flush: Task<Void, Never>?
     private var reassembler: Reassembler
     private var reorder: [UInt32: SyncRecord] = [:]
     private var expected: UInt32 = 1
@@ -70,7 +73,10 @@ actor SyncEngine {
         await sendStart()
 
         let watchdog = Task { await watch(conn) }
-        defer { watchdog.cancel() }
+        defer {
+            watchdog.cancel()
+            cancelFlush()
+        }
 
         for await data in conn.incoming {
             switch try? Packet.decode(data) {
@@ -164,7 +170,7 @@ actor SyncEngine {
         // While the device has more to send, let a few records share one fsync. Half the
         // window leaves it free to keep sending meanwhile.
         let held = UInt32(reorder.count)
-        if held < window / 2, expected + held < next { return }
+        if held < window / 2, expected + held < next { return scheduleFlush() }
         await commit()
 
         // Everything but `expected` has arrived, so the device is stuck on its window.
@@ -177,6 +183,7 @@ actor SyncEngine {
     /// ACK. The device no longer has anything below `oldest`, so ids there that never arrived
     /// are lost.
     private func commit(lostBelow oldest: UInt32 = 0) async {
+        cancelFlush()
         var batch: [RecordJournal.Entry] = []
         var end = expected
         while true {
@@ -214,6 +221,24 @@ actor SyncEngine {
             log.info("caught up", ["last": "\(expected - 1)"])
             emit(.caughtUp(lastRecordID: expected - 1))
         }
+    }
+
+    /// One timer per batch, started by its first record, so later arrivals can't push the
+    /// write back.
+    private func scheduleFlush() {
+        guard flush == nil else { return }
+        flush = Task {
+            try? await Task.sleep(nanoseconds: Self.batchDelay)
+            if Task.isCancelled { return }
+            await commit()
+            // The read loop may be idle, so closing the link is how it learns of a failure.
+            if fatal != nil { await connection?.close() }
+        }
+    }
+
+    private func cancelFlush() {
+        flush?.cancel()
+        flush = nil
     }
 
     private var isCaughtUp: Bool {
