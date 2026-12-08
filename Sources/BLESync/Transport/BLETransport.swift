@@ -2,9 +2,6 @@ import Foundation
 
 /// Everything the sync engine needs from a radio. CoreBluetooth implements it for
 /// real devices, the simulator implements it in-process for tests.
-///
-/// `package` visibility: other targets in this package (simulator, tests, demo)
-/// can see it, apps using the library can't.
 package protocol BLETransport: Sendable {
     func discover(timeout: TimeInterval) async throws -> [DiscoveredDevice]
     func connect(to device: DeviceID) async throws -> any BLEConnection

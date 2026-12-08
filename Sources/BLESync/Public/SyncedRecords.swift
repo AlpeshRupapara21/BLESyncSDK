@@ -1,6 +1,6 @@
 import Foundation
 
-/// Stored records in id order. Pull-based: a page is read from disk only when you ask, so a
+/// Stored records in id order. Pull-based: a record is read from disk only when you ask, so a
 /// slow consumer lags behind on disk instead of buffering in memory.
 ///
 /// Waits for new records while the client is alive; break out or cancel the task to stop.
@@ -9,50 +9,27 @@ public struct SyncedRecords: AsyncSequence, Sendable {
 
     let journal: RecordJournal
     let afterID: UInt32
-    var pageSize = 32
 
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(journal: journal, afterID: afterID, pageSize: pageSize)
+        AsyncIterator(journal: journal, reader: try? journal.makeReader(), afterID: afterID)
     }
 
     public struct AsyncIterator: AsyncIteratorProtocol {
-        private let journal: RecordJournal
-        private let reader: JournalReader?
-        private let afterID: UInt32
-        private let pageSize: Int
-        private var offset: UInt64 = 0
-        private var page: [SyncRecord] = []
-        private var pageIndex = 0
-
-        init(journal: RecordJournal, afterID: UInt32, pageSize: Int) {
-            self.journal = journal
-            self.reader = try? journal.makeReader()
-            self.afterID = afterID
-            self.pageSize = Swift.max(1, pageSize)
-        }
+        let journal: RecordJournal
+        let reader: JournalReader?
+        let afterID: UInt32
 
         public mutating func next() async -> SyncRecord? {
             guard let reader else { return nil }
-
             while !Task.isCancelled {
-                if pageIndex < page.count {
-                    defer { pageIndex += 1 }
-                    return page[pageIndex]
-                }
-
-                page.removeAll(keepingCapacity: true)
-                pageIndex = 0
-
                 let committed = journal.committedSize
-                let (entries, end) = reader.entries(from: offset, limit: committed, maxEntries: pageSize)
-                offset = end
-                for case .record(let r) in entries where r.id > afterID {
-                    page.append(r)
-                }
-
-                if entries.isEmpty {
+                if let entry = try? reader.next(limit: committed) {
+                    if case .record(let record) = entry, record.id > afterID { return record }
+                } else {
                     // Committed bytes that won't decode would otherwise be retried forever.
-                    guard offset >= committed, await journal.waitForGrowth(beyond: offset) else { return nil }
+                    guard reader.offset >= committed, await journal.waitForGrowth(beyond: reader.offset) else {
+                        return nil
+                    }
                 }
             }
             return nil

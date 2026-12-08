@@ -1,60 +1,49 @@
 import Foundation
 
-package enum WireError: Error, Equatable {
+enum WireError: Error {
     case truncated
-    case unknownType(UInt8)
     case invalidField(String)
-    case crcMismatch
 }
 
 /// Little-endian reader that never traps on short input.
-package struct ByteReader {
-    private let data: Data
-    private var offset: Int
+struct ByteReader {
+    private var data: Data
 
-    package init(_ data: Data) {
+    init(_ data: Data) {
         self.data = data
-        self.offset = data.startIndex
     }
 
-    package var remaining: Int { data.endIndex - offset }
+    var remaining: Int { data.count }
 
-    package mutating func u8() throws -> UInt8 {
-        guard remaining >= 1 else { throw WireError.truncated }
-        defer { offset += 1 }
-        return data[offset]
+    mutating func int<T: FixedWidthInteger>() throws -> T {
+        try bytes(MemoryLayout<T>.size).reversed().reduce(0) { $0 << 8 | T($1) }
     }
 
-    package mutating func u16() throws -> UInt16 { try int(UInt16.self) }
-    package mutating func u32() throws -> UInt32 { try int(UInt32.self) }
-    package mutating func u64() throws -> UInt64 { try int(UInt64.self) }
-
-    package mutating func bytes(_ count: Int) throws -> Data {
-        guard count >= 0, remaining >= count else { throw WireError.truncated }
-        defer { offset += count }
-        return Data(data[offset..<offset + count])
+    mutating func bytes(_ count: Int) throws -> Data {
+        guard count >= 0, data.count >= count else { throw WireError.truncated }
+        defer { data = data.dropFirst(count) }
+        return Data(data.prefix(count))
     }
 
-    package mutating func rest() -> Data {
-        defer { offset = data.endIndex }
-        return Data(data[offset...])
-    }
-
-    private mutating func int<T: FixedWidthInteger>(_: T.Type) throws -> T {
-        let size = MemoryLayout<T>.size
-        guard remaining >= size else { throw WireError.truncated }
-        var value: T = 0
-        for i in 0..<size {
-            value |= T(data[offset + i]) << (8 * i)
-        }
-        offset += size
-        return value
+    mutating func rest() -> Data {
+        defer { data = Data() }
+        return Data(data)
     }
 }
 
 extension Data {
-    package mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
-        var le = value.littleEndian
-        Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
+        Swift.withUnsafeBytes(of: value.littleEndian) { append(contentsOf: $0) }
+    }
+}
+
+/// CRC-32/ISO-HDLC (the zlib one).
+enum CRC32 {
+    private static let table: [UInt32] = (0..<256).map { i in
+        (0..<8).reduce(UInt32(i)) { c, _ in c & 1 != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
+    }
+
+    static func checksum(_ data: Data) -> UInt32 {
+        ~data.reduce(0xFFFF_FFFF) { crc, byte in table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8) }
     }
 }

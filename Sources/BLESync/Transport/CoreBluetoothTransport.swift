@@ -1,15 +1,14 @@
-#if canImport(CoreBluetooth)
 @preconcurrency import CoreBluetooth
 import Foundation
+
+private typealias GATT = (service: CBUUID, data: CBUUID, control: CBUUID)
 
 /// All CoreBluetooth state, here and in the connection, is touched only on `queue`.
 final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable {
     private static let connectTimeout: TimeInterval = 10
 
     private let queue = DispatchQueue(label: "blesync.bluetooth")
-    private let service: CBUUID
-    private let data: CBUUID
-    private let control: CBUUID
+    private let gatt: GATT
 
     /// Lazy so the Bluetooth permission prompt waits until the app actually asks for something.
     private lazy var central = CBCentralManager(delegate: self, queue: queue)
@@ -21,9 +20,9 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
     private var connections: [UUID: CoreBluetoothConnection] = [:]
 
     init(configuration: SyncConfiguration) {
-        service = CBUUID(string: configuration.serviceUUID)
-        data = CBUUID(string: configuration.dataCharacteristicUUID)
-        control = CBUUID(string: configuration.controlCharacteristicUUID)
+        gatt = (CBUUID(string: configuration.serviceUUID),
+                CBUUID(string: configuration.dataCharacteristicUUID),
+                CBUUID(string: configuration.controlCharacteristicUUID))
         super.init()
     }
 
@@ -32,7 +31,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
         queue.sync {
             if scans == 0 { found.removeAll() }
             scans += 1
-            central.scanForPeripherals(withServices: [service])
+            central.scanForPeripherals(withServices: [gatt.service])
         }
         try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
         let devices = queue.sync {
@@ -51,10 +50,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
             guard let known else { throw SyncError.deviceNotFound }
 
             connections[device.uuid]?.shutdown()
-            let connection = CoreBluetoothConnection(
-                peripheral: known, central: central, queue: queue,
-                service: service, data: data, control: control
-            )
+            let connection = CoreBluetoothConnection(peripheral: known, central: central, queue: queue, gatt: gatt)
             connections[device.uuid] = connection
             return connection
         }
@@ -80,9 +76,8 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
 
     /// Runs `start` on the queue and suspends until something resumes `waiter`. A timeout
     /// and task cancellation count too; the first one wins.
-    private func wait(
-        for waiter: Waiter, timeout: TimeInterval? = nil, start: @escaping @Sendable () -> Void
-    ) async throws {
+    private func wait(for waiter: Waiter, timeout: TimeInterval? = nil, start: @escaping @Sendable () -> Void)
+        async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
@@ -124,10 +119,8 @@ extension CoreBluetoothTransport: CBCentralManagerDelegate {
         }
     }
 
-    func centralManager(
-        _ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-        advertisementData: [String: Any], rssi: NSNumber
-    ) {
+    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+                        advertisementData: [String: Any], rssi: NSNumber) {
         peripherals[peripheral.identifier] = peripheral
         found[peripheral.identifier] = DiscoveredDevice(
             id: DeviceID(peripheral.identifier),
@@ -160,33 +153,26 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
     private let sink: AsyncStream<Data>.Continuation
     private let central: CBCentralManager
     private let queue: DispatchQueue
-    private let service: CBUUID
-    private let data: CBUUID
-    private let control: CBUUID
+    private let gatt: GATT
     private var commands: CBCharacteristic?
     private var writes: [CheckedContinuation<Void, Error>] = []
     private var isClosed = false
 
-    init(
-        peripheral: CBPeripheral, central: CBCentralManager, queue: DispatchQueue,
-        service: CBUUID, data: CBUUID, control: CBUUID
-    ) {
+    init(peripheral: CBPeripheral, central: CBCentralManager, queue: DispatchQueue, gatt: GATT) {
         var sink: AsyncStream<Data>.Continuation!
         incoming = AsyncStream(Data.self, bufferingPolicy: .bufferingOldest(256)) { sink = $0 }
         self.sink = sink
         self.peripheral = peripheral
         self.central = central
         self.queue = queue
-        self.service = service
-        self.data = data
-        self.control = control
+        self.gatt = gatt
         super.init()
         peripheral.delegate = self
     }
 
     func discover() {
         didConnect = true
-        peripheral.discoverServices([service])
+        peripheral.discoverServices([gatt.service])
     }
 
     func send(_ data: Data) async throws {
@@ -213,49 +199,41 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
         writes.forEach { $0.resume(throwing: SyncError.notConnected) }
         writes.removeAll()
         peripheral.delegate = nil
-        if central.state == .poweredOn {
-            central.cancelPeripheralConnection(peripheral)
-        }
+        if central.state == .poweredOn { central.cancelPeripheralConnection(peripheral) }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let match = peripheral.services?.first(where: { $0.uuid == service }) else { return shutdown() }
-        peripheral.discoverCharacteristics([data, control], for: match)
+        guard let match = peripheral.services?.first(where: { $0.uuid == gatt.service }) else { return shutdown() }
+        peripheral.discoverCharacteristics([gatt.data, gatt.control], for: match)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         let characteristics = service.characteristics ?? []
-        commands = characteristics.first { $0.uuid == control }
-        guard commands != nil, let notifier = characteristics.first(where: { $0.uuid == data }) else {
+        commands = characteristics.first { $0.uuid == gatt.control }
+        guard commands != nil, let notifier = characteristics.first(where: { $0.uuid == gatt.data }) else {
             return shutdown()
         }
         peripheral.setNotifyValue(true, for: notifier)
     }
 
-    func peripheral(
-        _ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?
-    ) {
+    func peripheral(_ peripheral: CBPeripheral,
+                    didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, characteristic.isNotifying else { return shutdown() }
         ready.resume(throwing: nil)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, characteristic.uuid == data, let value = characteristic.value else { return }
+        guard error == nil, characteristic.uuid == gatt.data, let value = characteristic.value else { return }
         sink.yield(value)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         guard !writes.isEmpty else { return }
-        let continuation = writes.removeFirst()
-        if error == nil {
-            continuation.resume()
-        } else {
-            continuation.resume(throwing: SyncError.notConnected)
-        }
+        writes.removeFirst().resume(with: error == nil ? .success(()) : .failure(SyncError.notConnected))
     }
 
     func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
-        if invalidatedServices.contains(where: { $0.uuid == service }) { shutdown() }
+        if invalidatedServices.contains(where: { $0.uuid == gatt.service }) { shutdown() }
     }
 }
 
@@ -282,4 +260,3 @@ private final class Waiter: @unchecked Sendable {
         continuation = nil
     }
 }
-#endif

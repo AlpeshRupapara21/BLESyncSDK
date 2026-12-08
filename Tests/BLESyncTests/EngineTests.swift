@@ -39,6 +39,25 @@ final class EngineTests: SyncTestCase {
         XCTAssertEqual(try gapsOnDisk(), [1...1])
     }
 
+    func testBackoffKeepsGrowingWhenTheLinkDropsRightAfterEveryStatus() async throws {
+        var configuration = configuration()
+        configuration.reconnect.initialDelay = 1
+        configuration.reconnect.maxDelay = 100
+        configuration.reconnect.jitter = 0
+        let delays = Delays()
+        let transport = FlappingTransport(status: status(oldest: 1, next: 1))
+        let client = try BLESyncClient(configuration: configuration, transport: transport) { delay in
+            // Park after the fifth connect.
+            if delays.add(delay) == 5 { try await Task.sleep(nanoseconds: 60_000_000_000) }
+        }
+
+        try await client.startSync(with: DeviceID(UUID()))
+        try await eventually("five reconnect delays") { delays.all.count == 5 }
+        await client.stop()
+
+        XCTAssertEqual(delays.all, [1, 2, 4, 8, 16])
+    }
+
     private func engine() throws -> (SyncEngine, Events) {
         var configuration = configuration()
         configuration.stallTimeout = 60
@@ -84,4 +103,32 @@ private final class ScriptedLink: BLEConnection, @unchecked Sendable {
     }
 
     func close() async { sink.finish() }
+}
+
+/// Every connection delivers one STATUS and drops.
+private struct FlappingTransport: BLETransport {
+    let status: Data
+
+    func discover(timeout: TimeInterval) async throws -> [DiscoveredDevice] { [] }
+
+    func connect(to device: DeviceID) async throws -> any BLEConnection {
+        let link = ScriptedLink()
+        link.deliver(status)
+        link.finish()
+        return link
+    }
+}
+
+private final class Delays: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [TimeInterval] = []
+
+    var all: [TimeInterval] { lock.sync { recorded } }
+
+    func add(_ delay: TimeInterval) -> Int {
+        lock.sync {
+            recorded.append(delay)
+            return recorded.count
+        }
+    }
 }

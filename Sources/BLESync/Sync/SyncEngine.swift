@@ -1,7 +1,6 @@
 import Foundation
 
-package struct SyncStats: Sendable, Equatable {
-    package var persisted = 0
+package struct SyncStats: Sendable {
     package var duplicatesDropped = 0
     package var malformedPackets = 0
     package var rejectedRecords = 0
@@ -18,7 +17,7 @@ package struct SyncStats: Sendable, Equatable {
 /// Anything that doesn't fit is dropped; the watchdog re-requests from `expected` and gives up
 /// on the link if that doesn't help.
 actor SyncEngine {
-    enum SessionEnd: Equatable {
+    enum SessionEnd {
         case linkLost(madeProgress: Bool)
         case fatal(SyncError)
     }
@@ -27,7 +26,6 @@ actor SyncEngine {
     private static let idleTicks = 5
     /// How long fragments that complete nothing can hold off a resend.
     private static let slowTicks = 10
-    private static let maxPatience = 4
 
     private let journal: RecordJournal
     private let config: SyncConfiguration
@@ -44,26 +42,21 @@ actor SyncEngine {
     private var unconfirmed: DeviceStatus?
     private var reportedLast: UInt32?
     private var fatal: SyncError?
-
-    private var progress = 0
     private var inbound = 0
     private var completed = 0
-    private var resendMark = -1
-
+    private var resentAt: UInt32 = 0
     private(set) var stats = SyncStats()
 
     init(journal: RecordJournal, config: SyncConfiguration, log: Log, emit: @escaping @Sendable (SyncEvent) -> Void) {
         let window = min(max(config.window, 1), Int(UInt8.max))
+        let maxRecordBytes = RecordCodec.headerSize + config.maxPayloadSize + 4
         self.journal = journal
         self.config = config
         self.window = UInt32(window)
         self.log = log
         self.emit = emit
-        self.reassembler = Reassembler(limits: .init(
-            maxPartialRecords: max(2, window),
-            maxRecordBytes: RecordCodec.headerSize + config.maxPayloadSize + 4
-        ))
-        self.lastBootID = journal.lastBootID
+        reassembler = Reassembler(limits: .init(maxPartialRecords: max(2, window), maxRecordBytes: maxRecordBytes))
+        lastBootID = journal.lastBootID
     }
 
     /// Held records stay valid across reconnects, but not across a new `startSync`, which
@@ -72,17 +65,12 @@ actor SyncEngine {
         reorder.removeAll()
     }
 
-    /// Syncs until the link drops, stalls for good, or something fatal happens.
     func run(_ conn: any BLEConnection) async -> SessionEnd {
         connection = conn
         reassembler.reset()
-        knownNext = nil
-        unconfirmed = nil
-        reportedLast = nil
-        resendMark = -1
-        fatal = nil
+        (knownNext, unconfirmed, reportedLast, fatal, resentAt) = (nil, nil, nil, nil, 0)
         expected = journal.lastRecordID &+ 1
-        let before = progress
+        let resumedAt = expected
 
         log.info("session started", ["resumeFrom": "\(expected)"])
         await sendStart()
@@ -91,26 +79,20 @@ actor SyncEngine {
         defer { watchdog.cancel() }
 
         for await data in conn.incoming {
-            await handle(data)
+            switch try? Packet.decode(data) {
+            case .status(let status): await handle(status)
+            case .fragment(let fragment): await handle(fragment)
+            case nil:
+                stats.malformedPackets += 1
+                log.debug("dropped malformed packet", ["bytes": "\(data.count)"])
+            }
             if fatal != nil { break }
         }
 
         connection = nil
         if let fatal { return .fatal(fatal) }
         log.info("session ended")
-        return .linkLost(madeProgress: progress != before || reportedLast != nil)
-    }
-
-    private func handle(_ data: Data) async {
-        switch try? Packet.decode(data) {
-        case .status(let status):
-            await handle(status)
-        case .fragment(let fragment):
-            await handle(fragment)
-        case nil:
-            stats.malformedPackets += 1
-            log.debug("dropped malformed packet", ["bytes": "\(data.count)"])
-        }
+        return .linkLost(madeProgress: expected != resumedAt)
     }
 
     private func handle(_ status: DeviceStatus) async {
@@ -129,8 +111,7 @@ actor SyncEngine {
                   (first.oldest > expected) == overwritten
             else {
                 unconfirmed = status
-                await sendStart()
-                return
+                return await sendStart()
             }
             oldest = min(first.oldest, status.oldest)
         }
@@ -146,42 +127,8 @@ actor SyncEngine {
             emit(.deviceRebooted(bootID: status.bootID))
         }
         lastBootID = status.bootID
-
-        if oldest > expected {
-            do {
-                try skip(to: oldest)
-            } catch {
-                log.error("journal write failed")
-                fatal = .storageFailure("journal write failed")
-                return
-            }
-            reassembler.discard(below: expected)
-            await send(.ack(through: expected - 1))
-        }
-
         knownNext = status.next
-        await commitReady()
-        reportIfCaughtUp()
-    }
-
-    /// The device no longer has anything below `oldest`. Records already held here are
-    /// still stored; only the ids that never arrived are lost.
-    private func skip(to oldest: UInt32) throws {
-        while expected < oldest {
-            if let record = reorder.removeValue(forKey: expected) {
-                try journal.append(record)
-                expected += 1
-                stats.persisted += 1
-            } else {
-                let held = reorder.keys.filter { $0 > expected && $0 < oldest }.min()
-                let lost = expected...((held ?? oldest) - 1)
-                try journal.appendGap(lost)
-                log.warning("records overwritten on device", ["from": "\(lost.lowerBound)", "to": "\(lost.upperBound)"])
-                emit(.recordsLost(lost))
-                expected = lost.upperBound + 1
-            }
-            progress += 1
-        }
+        await commit(lostBelow: oldest)
     }
 
     private func handle(_ fragment: Fragment) async {
@@ -203,8 +150,8 @@ actor SyncEngine {
 
         let buffered = reassembler.bufferedBytes
         let bytes = reassembler.add(fragment)
-        stats.peakPartialRecords = max(stats.peakPartialRecords, reassembler.peakPartialRecords)
-        stats.peakBufferedFragmentBytes = max(stats.peakBufferedFragmentBytes, reassembler.peakBufferedBytes)
+        stats.peakPartialRecords = reassembler.peakPartialRecords
+        stats.peakBufferedFragmentBytes = reassembler.peakBufferedBytes
 
         guard let bytes else {
             if reassembler.bufferedBytes > buffered { inbound += 1 }
@@ -213,14 +160,13 @@ actor SyncEngine {
         guard let record = try? RecordCodec.decode(bytes, maxPayload: config.maxPayloadSize), record.id == id else {
             stats.rejectedRecords += 1
             log.warning("record failed validation", ["id": "\(id)"])
-            await requestResend()
-            return
+            return await requestResend()
         }
 
         reorder[id] = record
         completed += 1
         stats.peakReorderBuffer = max(stats.peakReorderBuffer, reorder.count)
-        await commitReady()
+        await commit()
 
         // Everything but `expected` has arrived, so the device is stuck on its window.
         if !reorder.isEmpty, reorder.count >= Int(window) - 1 {
@@ -228,58 +174,60 @@ actor SyncEngine {
         }
     }
 
-    /// Persists everything contiguous from `expected`, then sends one cumulative ACK.
-    private func commitReady() async {
+    /// Persists everything contiguous from `expected`, then sends one cumulative ACK. The
+    /// device no longer has anything below `oldest`, so ids there that never arrived are lost.
+    private func commit(lostBelow oldest: UInt32 = 0) async {
         let first = expected
-        while let record = reorder.removeValue(forKey: expected) {
-            do {
-                try journal.append(record)
-            } catch {
-                log.error("journal write failed")
-                fatal = .storageFailure("journal write failed")
-                return
+        do {
+            while true {
+                if let record = reorder.removeValue(forKey: expected) {
+                    try journal.append(record)
+                    expected &+= 1
+                } else if expected < oldest {
+                    let lost = expected...(min(reorder.keys.min() ?? oldest, oldest) - 1)
+                    try journal.appendGap(lost)
+                    log.warning("records overwritten on device",
+                                ["from": "\(lost.lowerBound)", "to": "\(lost.upperBound)"])
+                    emit(.recordsLost(lost))
+                    expected = lost.upperBound + 1
+                } else {
+                    break
+                }
             }
-            expected &+= 1
-            progress += 1
-            stats.persisted += 1
+        } catch {
+            log.error("journal write failed")
+            fatal = .storageFailure("journal write failed")
+            return
         }
 
-        guard expected != first else { return }
-        reassembler.discard(below: expected)
-        await send(.ack(through: expected - 1))
-        reportIfCaughtUp()
+        if expected != first {
+            reassembler.discard(below: expected)
+            await send(.ack(through: expected - 1))
+        }
+        if isCaughtUp, reportedLast != expected - 1 {
+            reportedLast = expected - 1
+            log.info("caught up", ["last": "\(expected - 1)"])
+            emit(.caughtUp(lastRecordID: expected - 1))
+        }
     }
 
     private var isCaughtUp: Bool {
-        guard let knownNext, unconfirmed == nil else { return false }
-        return expected >= knownNext
-    }
-
-    private func reportIfCaughtUp() {
-        guard isCaughtUp, reportedLast != expected - 1 else { return }
-        reportedLast = expected - 1
-        log.info("caught up", ["last": "\(expected - 1)"])
-        emit(.caughtUp(lastRecordID: expected - 1))
+        unconfirmed == nil && knownNext.map { expected >= $0 } == true
     }
 
     private func watch(_ conn: any BLEConnection) async {
         let interval = UInt64(max(config.stallTimeout, 0.001) * 1_000_000_000)
-        var seen = (progress: progress, inbound: inbound)
-        var stalls = 0
-        var quiet = 0
+        var seen = (expected: expected, inbound: inbound)
+        var (stalls, quiet, slow, idle) = (0, 0, 0, 0)
         var completedAtResend = completed
-        var idle = 0
-        var slow = 0
 
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: interval)
             if Task.isCancelled { return }
-            defer { seen = (progress, inbound) }
+            defer { seen = (expected, inbound) }
 
-            if progress != seen.progress {
-                stalls = 0
-                quiet = 0
-                slow = 0
+            if expected != seen.expected {
+                (stalls, quiet, slow) = (0, 0, 0)
             } else if inbound != seen.inbound, slow < Self.slowTicks {
                 // A slow record is still arriving; rewinding now would restart it.
                 slow += 1
@@ -287,19 +235,15 @@ actor SyncEngine {
             } else if isCaughtUp {
                 // A live record can be lost without a trace, so look again now and then.
                 stalls = 0
-                idle += 1
-                if idle == Self.idleTicks {
-                    idle = 0
-                    await sendStart()
-                }
-            } else if completed == completedAtResend, quiet + 1 < min(1 << min(stalls, 8), Self.maxPatience) {
+                idle = (idle + 1) % Self.idleTicks
+                if idle == 0 { await sendStart() }
+            } else if completed == completedAtResend, quiet + 1 < 1 << min(stalls, 2) {
                 // Each resend rewinds the device. If the last one delivered nothing, the link
                 // may be slower than `stallTimeout`, and a fixed rate would rewind it forever.
                 quiet += 1
             } else if stalls >= config.maxStallRetries {
                 log.warning("no progress, dropping link", ["retries": "\(stalls)"])
-                await conn.close()
-                return
+                return await conn.close()
             } else {
                 quiet = 0
                 completedAtResend = completed
@@ -314,8 +258,8 @@ actor SyncEngine {
     /// At most one resend per unit of progress, so a burst of bad packets doesn't turn into
     /// a burst of START commands.
     private func requestResend() async {
-        guard resendMark != progress else { return }
-        resendMark = progress
+        guard resentAt != expected else { return }
+        resentAt = expected
         stats.resendRequests += 1
         await sendStart()
     }
@@ -325,9 +269,8 @@ actor SyncEngine {
     }
 
     private func send(_ command: Command) async {
-        guard let connection else { return }
         do {
-            try await connection.send(command.encode())
+            try await connection?.send(command.encode())
         } catch {
             // The link is going away; `incoming` finishes and the reconnect loop takes over.
             log.debug("write failed")

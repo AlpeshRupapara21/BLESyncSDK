@@ -1,5 +1,33 @@
 import Foundation
 
+public enum SyncEvent: Sendable, Equatable {
+    case connecting(attempt: Int)
+    case connected
+    case disconnected
+    /// The device reported a new boot id since we last talked to it.
+    case deviceRebooted(bootID: UInt32)
+    /// These records were overwritten in the device's ring buffer before we could
+    /// fetch them. They can't be recovered.
+    case recordsLost(ClosedRange<UInt32>)
+    /// Everything the device had has been persisted locally.
+    case caughtUp(lastRecordID: UInt32)
+    /// Reconnect attempts ran out.
+    case gaveUp
+    case failed(SyncError)
+}
+
+public enum SyncError: Error, Sendable, Equatable {
+    case bluetoothUnavailable
+    case deviceNotFound
+    case connectionFailed
+    case notConnected
+    case alreadySyncing
+    /// The device's record counter went backwards (factory reset / flash wipe).
+    /// Local data is kept; sync stops so nothing gets silently mixed up.
+    case deviceSequenceReset
+    case storageFailure(String)
+}
+
 /// Entry point of the SDK.
 ///
 /// ```swift
@@ -28,11 +56,7 @@ public actor BLESyncClient {
 
     /// A client that talks to real hardware through CoreBluetooth.
     public init(configuration: SyncConfiguration) throws {
-        #if canImport(CoreBluetooth)
         try self.init(configuration: configuration, transport: CoreBluetoothTransport(configuration: configuration))
-        #else
-        throw SyncError.bluetoothUnavailable
-        #endif
     }
 
     /// Lets tests and the simulator swap the radio out and control time and randomness.
@@ -45,28 +69,23 @@ public actor BLESyncClient {
         }
     ) throws {
         let log = Log(handler: configuration.logHandler)
-        let journal: RecordJournal
-        do {
-            journal = try RecordJournal(directory: configuration.storageDirectory)
-        } catch {
+        guard let journal = try? RecordJournal(directory: configuration.storageDirectory) else {
             throw SyncError.storageFailure("cannot open journal")
         }
         if journal.recoveredTornBytes > 0 {
             log.warning("recovered from interrupted write", ["droppedBytes": "\(journal.recoveredTornBytes)"])
         }
 
-        var continuation: AsyncStream<SyncEvent>.Continuation!
-        let stream = AsyncStream(SyncEvent.self, bufferingPolicy: .bufferingNewest(64)) { continuation = $0 }
-        let sink = continuation!
-        self.events = stream
-        self.eventSink = sink
+        var sink: AsyncStream<SyncEvent>.Continuation!
+        events = AsyncStream(SyncEvent.self, bufferingPolicy: .bufferingNewest(64)) { sink = $0 }
+        eventSink = sink
         self.config = configuration
         self.transport = transport
         self.journal = journal
         self.log = log
         self.sleep = sleep
         self.rng = SeededGenerator(seed: seed)
-        self.engine = SyncEngine(journal: journal, config: configuration, log: log) { sink.yield($0) }
+        engine = SyncEngine(journal: journal, config: configuration, log: log) { [eventSink] in eventSink.yield($0) }
     }
 
     deinit {

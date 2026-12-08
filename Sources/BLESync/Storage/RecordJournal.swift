@@ -1,215 +1,174 @@
 import Foundation
 
-package enum JournalError: Error, Equatable {
-    case closed
-    case io(String)
-    /// Only produced by the test hook `crashAfterBytes`.
-    case simulatedCrash
-}
+struct JournalClosed: Error {}
 
 /// Append-only, fsync'd log of records and gap markers, each stored as
 /// `length:u32 crc32:u32 kind:u8 body`. It is also the sync cursor, so there is no second
 /// file to disagree with it after a crash. A torn tail is cut off on open; that record was
 /// never ACKed, so the device sends it again.
-package final class RecordJournal: @unchecked Sendable {
-    package enum Entry: Equatable {
+final class RecordJournal: @unchecked Sendable {
+    enum Entry {
         case record(SyncRecord)
         case gap(ClosedRange<UInt32>)
     }
 
+    private typealias Waiter = CheckedContinuation<Bool, Never>
+
     static let fileName = "records.journal"
     static let maxEntrySize: UInt32 = 1 << 20
 
-    package let url: URL
-
+    private let url: URL
     private let lock = NSLock()
     private var handle: FileHandle?
     private var size: UInt64 = 0
     private var cursor: UInt32 = 0
     private var bootID: UInt32?
-    private var waiters: [Int: CheckedContinuation<Bool, Never>] = [:]
-    private var nextWaiterID = 0
+    private var waiters: [UUID: Waiter] = [:]
 
-    /// Test hook: on the next append write only this many bytes, then "crash".
-    package var crashAfterBytes: Int? {
+    /// Test hook: the next append writes only this many bytes, then "crashes".
+    var crashAfterBytes: Int? {
         get { lock.sync { _crashAfterBytes } }
         set { lock.sync { _crashAfterBytes = newValue } }
     }
     private var _crashAfterBytes: Int?
 
-    /// Bytes dropped from a torn tail when the journal was opened.
-    package private(set) var recoveredTornBytes: UInt64 = 0
+    private(set) var recoveredTornBytes: UInt64 = 0
 
-    package init(directory: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    init(directory: URL) throws {
+        let files = FileManager.default
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
         url = directory.appendingPathComponent(Self.fileName)
 
-        if !fm.fileExists(atPath: url.path) {
+        if !files.fileExists(atPath: url.path) {
             var attributes: [FileAttributeKey: Any] = [:]
             #if os(iOS)
             // BLE sync usually runs in the background, possibly while locked.
             attributes[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
             #endif
-            guard fm.createFile(atPath: url.path, contents: nil, attributes: attributes) else {
-                throw JournalError.io("cannot create journal")
-            }
+            files.createFile(atPath: url.path, contents: nil, attributes: attributes)
         }
 
-        do {
-            let h = try FileHandle(forUpdating: url)
-            let fileSize = try h.seekToEnd()
-            let reader = JournalReader(handle: h, ownsHandle: false)
-            var offset: UInt64 = 0
-            // A read error must fail the open, not pass for a torn tail and truncate.
-            while let found = try reader.entry(at: offset, limit: fileSize) {
-                apply(found.0)
-                offset = found.1
-            }
-            if offset < fileSize {
-                recoveredTornBytes = fileSize - offset
-                try h.truncate(atOffset: offset)
-                try h.synchronize()
-            }
-            size = offset
-            handle = h
-        } catch let error as JournalError {
-            throw error
-        } catch {
-            throw JournalError.io(String(describing: error))
+        let writer = try FileHandle(forUpdating: url)
+        let fileSize = try writer.seekToEnd()
+        let reader = try makeReader()
+        // A read error must fail the open, not pass for a torn tail and truncate.
+        while let entry = try reader.next(limit: fileSize) {
+            apply(entry)
         }
-    }
-
-    deinit {
-        try? handle?.close()
+        size = reader.offset
+        if size < fileSize {
+            recoveredTornBytes = fileSize - size
+            try writer.truncate(atOffset: size)
+            try writer.synchronize()
+        }
+        handle = writer
     }
 
     /// Highest record id covered by the journal (records and gaps). 0 = empty.
-    package var lastRecordID: UInt32 { lock.sync { cursor } }
-    package var lastBootID: UInt32? { lock.sync { bootID } }
-    package var committedSize: UInt64 { lock.sync { size } }
+    var lastRecordID: UInt32 { lock.sync { cursor } }
+    var lastBootID: UInt32? { lock.sync { bootID } }
+    var committedSize: UInt64 { lock.sync { size } }
 
     /// Durably appends the record. When this returns, the record survives a crash.
-    package func append(_ record: SyncRecord) throws {
-        try write(kind: 1, body: RecordCodec.encode(record), entry: .record(record))
+    func append(_ record: SyncRecord) throws {
+        try write(.record(record), kind: 1, body: RecordCodec.encode(record))
     }
 
-    /// Remembers that a range of ids is gone for good, so we don't report it again
-    /// after a restart.
-    package func appendGap(_ range: ClosedRange<UInt32>) throws {
+    /// Remembers that a range of ids is gone for good, so it isn't reported again after a restart.
+    func appendGap(_ range: ClosedRange<UInt32>) throws {
         var body = Data()
-        body.appendLE(range.lowerBound)
-        body.appendLE(range.upperBound)
-        try write(kind: 2, body: body, entry: .gap(range))
+        [range.lowerBound, range.upperBound].forEach { body.appendLE($0) }
+        try write(.gap(range), kind: 2, body: body)
     }
 
-    package func close() {
-        let pending: [CheckedContinuation<Bool, Never>] = lock.sync {
-            try? handle?.close()
-            handle = nil
-            defer { waiters.removeAll() }
-            return Array(waiters.values)
+    func close() {
+        let woken = lock.sync {
+            shut()
+            return takeWaiters()
         }
-        pending.forEach { $0.resume(returning: false) }
+        woken.forEach { $0.resume(returning: false) }
     }
 
-    /// Every gap marker on disk, oldest first.
-    package func gaps() -> [ClosedRange<UInt32>] {
+    func gaps() -> [ClosedRange<UInt32>] {
         guard let reader = try? makeReader() else { return [] }
         let limit = committedSize
-        var offset: UInt64 = 0
         var gaps: [ClosedRange<UInt32>] = []
-        while let found = try? reader.entry(at: offset, limit: limit) {
-            if case .gap(let range) = found.0 { gaps.append(range) }
-            offset = found.1
+        while let entry = try? reader.next(limit: limit) {
+            if case .gap(let range) = entry { gaps.append(range) }
         }
         return gaps
     }
 
-    package func makeReader() throws -> JournalReader {
+    func makeReader() throws -> JournalReader {
         JournalReader(handle: try FileHandle(forReadingFrom: url))
     }
 
     /// Suspends until the journal grows past `offset`. Returns false if the journal
     /// was closed (or the task cancelled) and no more data is coming.
-    package func waitForGrowth(beyond offset: UInt64) async -> Bool {
-        let id: Int = lock.sync {
-            nextWaiterID += 1
-            return nextWaiterID
-        }
+    func waitForGrowth(beyond offset: UInt64) async -> Bool {
+        let id = UUID()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                lock.lock()
-                if handle == nil || Task.isCancelled {
-                    lock.unlock()
-                    cont.resume(returning: false)
-                } else if size > offset {
-                    lock.unlock()
-                    cont.resume(returning: true)
-                } else {
-                    waiters[id] = cont
-                    lock.unlock()
+            await withCheckedContinuation { continuation in
+                let answer: Bool? = lock.sync {
+                    if handle == nil || Task.isCancelled { return false }
+                    if size > offset { return true }
+                    waiters[id] = continuation
+                    return nil
                 }
+                if let answer { continuation.resume(returning: answer) }
             }
         } onCancel: {
-            let cont = lock.sync { waiters.removeValue(forKey: id) }
-            cont?.resume(returning: false)
+            let waiter = lock.sync { waiters.removeValue(forKey: id) }
+            waiter?.resume(returning: false)
         }
     }
 
-    private func write(kind: UInt8, body: Data, entry: Entry) throws {
-        var payload = Data([kind])
-        payload.append(body)
+    private func write(_ entry: Entry, kind: UInt8, body: Data) throws {
+        let payload = Data([kind]) + body
         var bytes = Data()
         bytes.appendLE(UInt32(payload.count))
         bytes.appendLE(CRC32.checksum(payload))
         bytes.append(payload)
 
-        lock.lock()
-        guard let h = handle else {
-            lock.unlock()
-            throw JournalError.closed
+        let (woken, crashed) = try lock.sync { () -> ([Waiter], Bool) in
+            guard let handle else { throw JournalClosed() }
+            // Always write at the committed end, so a previously failed partial write gets
+            // overwritten instead of corrupting the log.
+            try handle.seek(toOffset: size)
+            if let torn = _crashAfterBytes {
+                _crashAfterBytes = nil
+                try handle.write(contentsOf: bytes.prefix(torn))
+                try handle.synchronize()
+                shut()
+                return (takeWaiters(), true)
+            }
+            try handle.write(contentsOf: bytes)
+            try handle.synchronize()
+            size += UInt64(bytes.count)
+            apply(entry)
+            return (takeWaiters(), false)
         }
+        woken.forEach { $0.resume(returning: !crashed) }
+        if crashed { throw JournalClosed() }
+    }
 
-        if let limit = _crashAfterBytes {
-            _crashAfterBytes = nil
-            try? h.seek(toOffset: size)
-            try? h.write(contentsOf: bytes.prefix(limit))
-            try? h.synchronize()
-            try? h.close()
-            handle = nil
-            let pending = Array(waiters.values)
-            waiters.removeAll()
-            lock.unlock()
-            pending.forEach { $0.resume(returning: false) }
-            throw JournalError.simulatedCrash
-        }
+    private func shut() {
+        try? handle?.close()
+        handle = nil
+    }
 
-        do {
-            // Always write at the committed end, so a previously failed partial
-            // write gets overwritten instead of corrupting the log.
-            try h.seek(toOffset: size)
-            try h.write(contentsOf: bytes)
-            try h.synchronize()
-        } catch {
-            lock.unlock()
-            throw JournalError.io(String(describing: error))
-        }
-
-        size += UInt64(bytes.count)
-        apply(entry)
-        let pending = Array(waiters.values)
-        waiters.removeAll()
-        lock.unlock()
-
-        pending.forEach { $0.resume(returning: true) }
+    /// Call with the lock held, resume after releasing it: the cancellation handler takes the
+    /// same lock, so resuming under it can deadlock.
+    private func takeWaiters() -> [Waiter] {
+        defer { waiters.removeAll() }
+        return Array(waiters.values)
     }
 
     private func apply(_ entry: Entry) {
         switch entry {
-        case .record(let r):
-            cursor = max(cursor, r.id)
-            bootID = r.bootID
+        case .record(let record):
+            cursor = max(cursor, record.id)
+            bootID = record.bootID
         case .gap(let range):
             cursor = max(cursor, range.upperBound)
         }
@@ -217,70 +176,52 @@ package final class RecordJournal: @unchecked Sendable {
 }
 
 /// Sequential reader with its own file handle, so readers never block the writer.
-package final class JournalReader {
+final class JournalReader {
     private let handle: FileHandle
-    private let ownsHandle: Bool
+    private(set) var offset: UInt64 = 0
 
-    init(handle: FileHandle, ownsHandle: Bool = true) {
+    init(handle: FileHandle) {
         self.handle = handle
-        self.ownsHandle = ownsHandle
     }
 
-    deinit {
-        if ownsHandle { try? handle.close() }
-    }
-
-    /// Decodes the entry at `offset`, or nil if it's incomplete or corrupt.
-    package func entry(at offset: UInt64, limit: UInt64) throws -> (RecordJournal.Entry, UInt64)? {
+    /// Decodes the entry at `offset` and moves past it. Returns nil, without moving, if there
+    /// is no complete and intact entry before `limit`.
+    func next(limit: UInt64) throws -> RecordJournal.Entry? {
         // FileHandle reads are autoreleased; scanning a big journal would otherwise pile them up.
         try autoreleasepool {
             guard limit >= offset + 8 else { return nil }
             try handle.seek(toOffset: offset)
             guard let header = try handle.read(upToCount: 8), header.count == 8 else { return nil }
             var fields = ByteReader(header)
-            let length = try fields.u32()
-            let crc = try fields.u32()
-            guard length > 0, length <= RecordJournal.maxEntrySize,
-                  limit >= offset + 8 + UInt64(length) else { return nil }
-
-            guard let payload = try handle.read(upToCount: Int(length)),
-                  payload.count == Int(length),
+            let length: UInt32 = try fields.int()
+            let crc: UInt32 = try fields.int()
+            let end = offset + 8 + UInt64(length)
+            guard length > 0, length <= RecordJournal.maxEntrySize, limit >= end,
+                  let payload = try handle.read(upToCount: Int(length)), payload.count == Int(length),
                   CRC32.checksum(payload) == crc,
-                  let entry = Self.decode(payload) else { return nil }
-            return (entry, offset + 8 + UInt64(length))
+                  let entry = Self.decode(payload)
+            else { return nil }
+            offset = end
+            return entry
         }
     }
 
     private static func decode(_ payload: Data) -> RecordJournal.Entry? {
         var body = ByteReader(payload)
-        switch try? body.u8() {
+        switch try? body.int() as UInt8 {
         case 1:
             return (try? RecordCodec.decode(body.rest())).map { .record($0) }
         case 2:
-            guard let from = try? body.u32(), let to = try? body.u32(), from <= to else { return nil }
+            guard let from: UInt32 = try? body.int(), let to: UInt32 = try? body.int(), from <= to else { return nil }
             return .gap(from...to)
         default:
             return nil
         }
     }
-
-    /// Reads up to `maxEntries` entries starting at `offset`.
-    package func entries(
-        from offset: UInt64, limit: UInt64, maxEntries: Int
-    ) -> (entries: [RecordJournal.Entry], end: UInt64) {
-        var out: [RecordJournal.Entry] = []
-        var cursor = offset
-        while out.count < maxEntries, let found = try? entry(at: cursor, limit: limit) {
-            out.append(found.0)
-            cursor = found.1
-        }
-        return (out, cursor)
-    }
 }
 
 extension NSLock {
     /// `withLock` only exists from iOS 16, we support 15.
-    @inline(__always)
     func sync<T>(_ body: () throws -> T) rethrows -> T {
         lock()
         defer { unlock() }

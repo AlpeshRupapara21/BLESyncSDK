@@ -21,11 +21,7 @@ public struct DeviceID: Sendable, Hashable, Codable {
     /// Short non-reversible tag used in logs, e.g. `dev#9c1f`.
     var redacted: String {
         // FNV-1a, good enough to tell devices apart in a log without leaking the id.
-        var hash: UInt32 = 2_166_136_261
-        for byte in uuid.uuidString.utf8 {
-            hash ^= UInt32(byte)
-            hash = hash &* 16_777_619
-        }
+        let hash = uuid.uuidString.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
         return "dev#" + String(hash & 0xFFFF, radix: 16)
     }
 }

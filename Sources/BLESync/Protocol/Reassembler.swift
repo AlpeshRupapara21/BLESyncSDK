@@ -10,13 +10,11 @@ struct Reassembler {
 
     private struct Partial {
         var chunks: [Data?]
-        var received = 0
         var bytes = 0
     }
 
     private let limits: Limits
     private var partials: [UInt32: Partial] = [:]
-
     private(set) var bufferedBytes = 0
     private(set) var peakPartialRecords = 0
     private(set) var peakBufferedBytes = 0
@@ -27,55 +25,47 @@ struct Reassembler {
 
     var partialCount: Int { partials.count }
 
-    /// Returns the full record bytes once the last missing fragment arrives.
-    mutating func add(_ f: Fragment) -> Data? {
-        guard f.count > 0, f.index < f.count else { return nil }
-        guard f.chunk.count <= limits.maxRecordBytes else { return nil }
-
-        if f.count == 1 {
-            drop(f.recordID)
-            return f.chunk
-        }
-
-        if var existing = partials[f.recordID], existing.chunks.count == Int(f.count) {
-            let i = Int(f.index)
-            guard existing.chunks[i] == nil else { return nil }
-            guard existing.bytes + f.chunk.count <= limits.maxRecordBytes else {
-                drop(f.recordID)
-                return nil
-            }
-            existing.chunks[i] = f.chunk
-            existing.received += 1
-            existing.bytes += f.chunk.count
-            bufferedBytes += f.chunk.count
-
-            if existing.received == existing.chunks.count {
-                drop(f.recordID, current: existing)
-                return existing.chunks.reduce(into: Data()) { $0.append($1!) }
-            }
-            partials[f.recordID] = existing
-            notePeaks()
-            return nil
+    mutating func add(_ fragment: Fragment) -> Data? {
+        let (id, index, count) = (fragment.recordID, Int(fragment.index), Int(fragment.count))
+        let size = fragment.chunk.count
+        guard index < count, size <= limits.maxRecordBytes else { return nil }
+        if count == 1 {
+            drop(id)
+            return fragment.chunk
         }
 
         // A different fragment count means an earlier header was bad. Start over.
-        drop(f.recordID)
-        guard makeRoom(for: f.recordID) else { return nil }
+        if partials[id]?.chunks.count != count {
+            drop(id)
+            if partials.count >= limits.maxPartialRecords {
+                // Evict the highest id; lower ids are needed sooner.
+                guard let victim = partials.keys.max(), victim > id else { return nil }
+                drop(victim)
+            }
+        }
 
-        var p = Partial(chunks: Array(repeating: nil, count: Int(f.count)))
-        p.chunks[Int(f.index)] = f.chunk
-        p.received = 1
-        p.bytes = f.chunk.count
-        partials[f.recordID] = p
-        bufferedBytes += p.bytes
-        notePeaks()
+        var partial = partials[id] ?? Partial(chunks: Array(repeating: nil, count: count))
+        guard partial.chunks[index] == nil else { return nil }
+        guard partial.bytes + size <= limits.maxRecordBytes else {
+            drop(id)
+            return nil
+        }
+        partial.chunks[index] = fragment.chunk
+
+        if !partial.chunks.contains(nil) {
+            drop(id)
+            return partial.chunks.reduce(into: Data()) { $0.append($1!) }
+        }
+        partial.bytes += size
+        bufferedBytes += size
+        partials[id] = partial
+        peakPartialRecords = max(peakPartialRecords, partials.count)
+        peakBufferedBytes = max(peakBufferedBytes, bufferedBytes)
         return nil
     }
 
     mutating func discard(below id: UInt32) {
-        for key in partials.keys where key < id {
-            drop(key)
-        }
+        partials.keys.filter { $0 < id }.forEach { drop($0) }
     }
 
     mutating func reset() {
@@ -83,23 +73,7 @@ struct Reassembler {
         bufferedBytes = 0
     }
 
-    private mutating func makeRoom(for id: UInt32) -> Bool {
-        guard partials.count >= limits.maxPartialRecords else { return true }
-        // Evict the highest id; lower ids are needed sooner.
-        guard let victim = partials.keys.max(), victim > id else { return false }
-        drop(victim)
-        return true
-    }
-
-    private mutating func drop(_ id: UInt32, current: Partial? = nil) {
-        if let p = current ?? partials[id] {
-            bufferedBytes -= p.bytes
-        }
-        partials[id] = nil
-    }
-
-    private mutating func notePeaks() {
-        peakPartialRecords = max(peakPartialRecords, partials.count)
-        peakBufferedBytes = max(peakBufferedBytes, bufferedBytes)
+    private mutating func drop(_ id: UInt32) {
+        bufferedBytes -= partials.removeValue(forKey: id)?.bytes ?? 0
     }
 }

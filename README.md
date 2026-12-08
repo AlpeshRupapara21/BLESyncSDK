@@ -101,7 +101,7 @@ Keep a reference to the client. Releasing it cancels the sync and ends `records(
              |  startSync / records() / events
              v
       BLESyncClient ----------------> SyncedRecords
-             |                              |  reads pages from disk
+             |                              |  reads from disk
       ConnectionLoop (backoff)              |
              |                              |
         SyncEngine ----> Reassembler        |
@@ -156,7 +156,7 @@ On START the device replies with STATUS, then streams from `max(from, oldest)` w
 - **Cumulative ACK.** After storing a contiguous run, one `ACK(last)` is sent. A resent record below the cursor repeats the ACK, which covers a lost ACK.
 - **Go-back-N.** To recover, the phone sends `START(cursor)` and the device rewinds. This happens on a CRC failure, when everything in the window except the next record has arrived, or on a stall.
 - **Stall watchdog.** No progress for `stallTimeout` (3 s) triggers a resend. A resend that delivers no record doubles the wait before the next one, up to 4 timeouts, so a slow link is not rewound over and over. After `maxStallRetries` (4) the link is dropped, about 45 s when nothing arrives. While caught up it re-sends START every 5 timeouts, in case a live record was lost.
-- **Backoff.** Reconnect delay doubles from 0.5 s to 30 s with 20% jitter. It resets after a session that made progress. `maxAttempts` is unlimited by default.
+- **Backoff.** Reconnect delay doubles from 0.5 s to 30 s with 20% jitter. It resets only after a session that stored a record or a gap marker, so a link that connects and drops keeps backing off. This also applies when the device has nothing new. `maxAttempts` is unlimited by default; if you set it, such sessions count toward it.
 
 STATUS carries no checksum and some reactions to it cannot be undone. A reboot, a lower counter or an overwritten range is acted on only after two reports agree. No fragment is stored or ACKed until the connection's STATUS has been accepted.
 
@@ -177,7 +177,7 @@ If the device's `next` or `bootID` goes backwards (factory reset), sync stops wi
 
 ## Backpressure and memory
 
-`records()` is pull-based. The iterator reads up to 32 entries from disk when the consumer asks. A slow consumer falls behind on disk and costs no extra memory. The radio side does not wait for the consumer.
+`records()` is pull-based. The iterator reads one entry from disk each time the consumer asks. A slow consumer falls behind on disk and costs no extra memory. The radio side does not wait for the consumer.
 
 | Buffer | Bound |
 | --- | --- |
@@ -207,16 +207,16 @@ Test numbers are listed under the table.
 | Swift Package, simple public API | `Package.swift`, `Public/` | 1, 14 |
 | CoreBluetooth behind an internal protocol | `Transport/BLETransport.swift` | all integration tests run on it |
 | Discovery and connection | `CoreBluetoothTransport`, `SimulatedTransport` | 15 (simulator only) |
-| Reconnect with retry and backoff | `ConnectionLoop`, `Backoff` | 4, 15, U6 |
+| Reconnect with retry and backoff | `ConnectionLoop`, `Backoff` | 4, 15, 18, U6 |
 | BLE data notifications | `BLEConnection.incoming` | 1 |
 | Fragment reassembly | `Reassembler` | 1, 2, U4 |
 | CRC validation | `CRC32`, `RecordCodec` | 2, U1, U2 |
-| Acknowledgements | `SyncEngine.commitReady` | 2, 3 |
+| Acknowledgements | `SyncEngine.commit` | 2, 3 |
 | Resume after disconnect | `SyncEngine.run`, journal cursor | 4, 8, 14 |
 | Record id, boot id, timestamp, type, payload, CRC | `SyncRecord` | 1, U2 |
-| Persist before ACK | `SyncEngine.commitReady`, `RecordJournal.write` | 3, 7 |
+| Persist before ACK | `SyncEngine.commit`, `RecordJournal.write` | 3, 7 |
 | No duplicate, missing or out-of-order records | `SyncEngine` cursor and reorder buffer | 1, 2, 4, 12 |
-| Report records lost to buffer overwrite | `SyncEngine.skip(to:)`, gap marker, `lostRanges()` | 5, 6, U8 |
+| Report records lost to buffer overwrite | `SyncEngine.commit`, gap marker, `lostRanges()` | 5, 6, U8 |
 | Records as an `AsyncSequence` | `SyncedRecords` | 1, 9 |
 | Backpressure, bounded memory | `SyncedRecords`, `Reassembler`, window | 9, U4, U5 |
 | No CoreBluetooth types in public API | `Transport/CoreBluetoothTransport.swift` is internal | by construction |
@@ -253,6 +253,7 @@ Integration tests:
 15. `testRetriesUntilTheDeviceAccepts`, `testGivesUpAfterMaxAttemptsAndCanBeRestarted`, `testDiscoverFindsTheDeviceOnlyWhileItIsReachable`
 16. `testLogsContainNoHealthDataOrDeviceIdentifiers`
 17. `testLinkSlowerThanTheStallTimeoutStillMakesProgress`
+18. `testBackoffKeepsGrowingWhenTheLinkDropsRightAfterEveryStatus`
 
 Unit tests: U1 CRC reference vector, U2 record round trip and rejection, U3 malformed input, U4 reassembler, U5 20,000-iteration fuzz, U6 backoff, U7 journal, U8 engine fed an exact packet sequence (held records survive an overwrite).
 
@@ -261,16 +262,16 @@ Unit tests: U1 CRC reference vector, U2 record round trip and rejection, U3 malf
 From `swift test` on an Apple silicon Mac, Swift 6.3.3, Xcode 26.6 (package built in Swift 5 mode):
 
 ```
-Executed 42 tests, with 0 failures (0 unexpected) in 21.264 (21.280) seconds
+Executed 43 tests, with 0 failures (0 unexpected) in 22.499 (22.514) seconds
 ```
 
 | Suite | Tests | Failures | Time |
 | --- | --- | --- | --- |
-| EngineTests | 2 | 0 | 0.006 s |
-| FailureTests | 13 | 0 | 7.169 s |
-| JournalTests | 7 | 0 | 0.074 s |
-| ProtocolTests | 9 | 0 | 0.282 s |
-| SyncTests | 11 | 0 | 13.733 s |
+| EngineTests | 3 | 0 | 0.009 s |
+| FailureTests | 13 | 0 | 7.993 s |
+| JournalTests | 7 | 0 | 0.061 s |
+| ProtocolTests | 9 | 0 | 0.348 s |
+| SyncTests | 11 | 0 | 14.088 s |
 
 Also checked: five consecutive runs green, `swift test --sanitize=thread` with no reports, `swift build` with no warnings, and the iOS device build.
 
@@ -281,10 +282,21 @@ synced             300
 lost               none
 duplicates dropped 216
 resends            49
-elapsed            3.54 s
+elapsed            3.53 s
 ```
 
 Counts and timing in the demo vary a little between runs, since resends depend on the clock.
+
+## Size
+
+| Target | Lines | Without blanks and comments |
+| --- | --- | --- |
+| `BLESync` | 1,513 | 1,171 |
+| `BLESyncSimulator` | 326 | 265 |
+| `blesync-demo` | 105 | 91 |
+| Tests | 1,019 | 857 |
+
+The `BLESync` release object files total 1,358,520 bytes on arm64 macOS, 157,648 of it machine code.
 
 ## Limitations and future work
 

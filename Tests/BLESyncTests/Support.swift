@@ -84,11 +84,19 @@ class SyncTestCase: XCTestCase {
     }
 }
 
+extension JournalReader {
+    func entries(limit: UInt64) -> [RecordJournal.Entry] {
+        var out: [RecordJournal.Entry] = []
+        while let entry = try? next(limit: limit) { out.append(entry) }
+        return out
+    }
+}
+
 /// Reads the journal file directly, without opening it for writing.
 func entriesOnDisk(in directory: URL) throws -> [RecordJournal.Entry] {
     let handle = try FileHandle(forReadingFrom: directory.appendingPathComponent(RecordJournal.fileName))
     let size = try handle.seekToEnd()
-    return JournalReader(handle: handle).entries(from: 0, limit: size, maxEntries: .max).entries
+    return JournalReader(handle: handle).entries(limit: size)
 }
 
 func recordsOnDisk(in directory: URL) -> [SyncRecord] {
