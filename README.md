@@ -292,8 +292,8 @@ The duplicate count and timing vary a little between runs, since resends depend 
 
 | Target | Lines | Without blanks and comments |
 | --- | --- | --- |
-| `BLESync` | 1,479 | 1,131 |
-| `BLESyncSimulator` | 326 | 265 |
+| `BLESync` | 1,495 | 1,131 |
+| `BLESyncSimulator` | 331 | 265 |
 | `blesync-demo` | 104 | 90 |
 | Tests | 1,126 | 938 |
 
