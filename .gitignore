@@ -4,3 +4,6 @@
 *.xcodeproj
 DerivedData/
 .DS_Store
+xcuserdata/
+*.xcworkspace
+.vscode/
