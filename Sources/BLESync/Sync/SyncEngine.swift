@@ -56,6 +56,7 @@ actor SyncEngine {
         lastBootID = journal.lastBootID
     }
 
+    // MARK: - Session
     /// Held records stay valid across reconnects, but not across a new `startSync`, which
     /// may point at another device.
     func discardHeldRecords() {
@@ -96,6 +97,7 @@ actor SyncEngine {
         return (expected != resumedAt, fatal)
     }
 
+    // MARK: - Packet handling
     private func handle(_ status: DeviceStatus) async {
         let rebooted = lastBootID.map { $0 != status.bootID } ?? false
         // Judged against a boot id that passed a CRC. `lastBootID` may come from a bad STATUS.
@@ -179,6 +181,7 @@ actor SyncEngine {
         }
     }
 
+    // MARK: - Commit
     /// Persists everything contiguous from `expected` in one write, then sends one cumulative
     /// ACK. The device no longer has anything below `oldest`, so ids there that never arrived
     /// are lost.
@@ -245,6 +248,7 @@ actor SyncEngine {
         unconfirmed == nil && knownNext.map { expected >= $0 } == true
     }
 
+    // MARK: - Watchdog
     private func watch(_ conn: any BLEConnection) async {
         let interval = UInt64(max(config.stallTimeout, 0.001) * 1_000_000_000)
         var seen = (expected: expected, inbound: inbound)
@@ -287,6 +291,7 @@ actor SyncEngine {
         }
     }
 
+    // MARK: - Sending
     /// At most one resend per unit of progress, so a burst of bad packets doesn't turn into
     /// a burst of START commands.
     private func requestResend() async {

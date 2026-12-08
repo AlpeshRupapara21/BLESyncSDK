@@ -92,6 +92,7 @@ public actor BLESyncClient {
         eventSink.finish()
     }
 
+    // MARK: - Public API
     /// Scans for wearables advertising the sync service.
     public func discover(timeout: TimeInterval = 5) async throws -> [DiscoveredDevice] {
         try await transport.discover(timeout: timeout)
@@ -140,6 +141,7 @@ public actor BLESyncClient {
 
     public var isSyncing: Bool { syncTask != nil }
 
+    // MARK: - Internals
     package var stats: SyncStats {
         get async { await engine.stats }
     }

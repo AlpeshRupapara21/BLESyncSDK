@@ -28,6 +28,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
         super.init()
     }
 
+    // MARK: - Discovery and connection
     func discover(timeout: TimeInterval) async throws -> [DiscoveredDevice] {
         try await poweredOn()
         queue.sync {
@@ -97,6 +98,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, @unchecked Sendable 
     }
 }
 
+// MARK: - CBCentralManagerDelegate
 extension CoreBluetoothTransport: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         resolvePower()
@@ -134,6 +136,7 @@ extension CoreBluetoothTransport: CBCentralManagerDelegate {
     }
 }
 
+// MARK: - Connection
 private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripheralDelegate, @unchecked Sendable {
     let incoming: AsyncStream<Data>
     private let peripheral: CBPeripheral
@@ -190,6 +193,7 @@ private final class CoreBluetoothConnection: NSObject, BLEConnection, CBPeripher
         if central.state == .poweredOn { central.cancelPeripheralConnection(peripheral) }
     }
 
+    // MARK: - CBPeripheralDelegate
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard let match = peripheral.services?.first(where: { $0.uuid == gatt.service }) else { return shutdown() }
         peripheral.discoverCharacteristics([gatt.data, gatt.control], for: match)

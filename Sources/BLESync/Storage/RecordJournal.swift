@@ -69,6 +69,7 @@ final class RecordJournal: @unchecked Sendable {
     var lastBootID: UInt32? { lock.sync { bootID } }
     var committedSize: UInt64 { lock.sync { size } }
 
+    // MARK: - Writing
     /// Durably appends the entries with one fsync. When this returns, they survive a crash.
     func append(_ entries: [Entry]) throws {
         var bytes = Data()
@@ -120,6 +121,7 @@ final class RecordJournal: @unchecked Sendable {
         woken.forEach { $0.resume(returning: false) }
     }
 
+    // MARK: - Reading
     func gaps() -> [ClosedRange<UInt32>] {
         guard let reader = try? makeReader() else { return [] }
         let limit = committedSize
@@ -134,6 +136,7 @@ final class RecordJournal: @unchecked Sendable {
         JournalReader(handle: try FileHandle(forReadingFrom: url))
     }
 
+    // MARK: - Waiters
     /// Suspends until the journal grows past `offset`. Returns false if the journal
     /// was closed (or the task cancelled) and no more data is coming.
     func waitForGrowth(beyond offset: UInt64) async -> Bool {
@@ -161,6 +164,7 @@ final class RecordJournal: @unchecked Sendable {
         return Array(waiters.values)
     }
 
+    // MARK: - Cursor
     private func apply(_ entry: Entry) {
         switch entry {
         case .record(let record):
@@ -172,6 +176,7 @@ final class RecordJournal: @unchecked Sendable {
     }
 }
 
+// MARK: - JournalReader
 /// Sequential reader with its own file handle, so readers never block the writer.
 final class JournalReader {
     private let handle: FileHandle

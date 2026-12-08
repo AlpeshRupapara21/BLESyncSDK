@@ -54,6 +54,7 @@ public actor SimulatedDevice {
 
     public var isConnected: Bool { link != nil }
 
+    // MARK: - Records
     /// Records new measurements, overwriting the oldest once the buffer is full. A connected
     /// phone gets them straight away.
     public func generate(count: Int) {
@@ -75,6 +76,7 @@ public actor SimulatedDevice {
         pump()
     }
 
+    // MARK: - Control
     public func disconnect() {
         link?.finish()
         link = nil
@@ -133,6 +135,7 @@ public actor SimulatedDevice {
         if connection === link { disconnect() }
     }
 
+    // MARK: - Commands
     func receive(_ data: Data, from connection: SimulatedConnection) throws {
         guard connection === link else { throw SyncError.notConnected }
         switch try? Command.decode(data) {
@@ -154,6 +157,7 @@ public actor SimulatedDevice {
         pump()
     }
 
+    // MARK: - Sending
     private func pump() {
         guard !isDraining, link != nil, isStreaming else { return }
         isDraining = true
@@ -188,6 +192,7 @@ public actor SimulatedDevice {
         return packets
     }
 
+    // MARK: - Faults
     private func transmit(_ packet: Data, on connection: SimulatedConnection) {
         packetsOnLink += 1
         if let limit = faults.disconnectAfterPackets, packetsOnLink > limit {
