@@ -84,6 +84,11 @@ class SyncTestCase: XCTestCase {
     }
 }
 
+extension RecordJournal {
+    func append(_ record: SyncRecord) throws { try append([.record(record)]) }
+    func appendGap(_ range: ClosedRange<UInt32>) throws { try append([.gap(range)]) }
+}
+
 extension JournalReader {
     func entries(limit: UInt64) -> [RecordJournal.Entry] {
         var out: [RecordJournal.Entry] = []

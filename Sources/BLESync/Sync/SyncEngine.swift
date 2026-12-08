@@ -82,6 +82,8 @@ actor SyncEngine {
             }
             if fatal != nil { break }
         }
+        // Not when cancelled: the client may be going away and closing the journal.
+        if fatal == nil, !Task.isCancelled { await commit() }
 
         connection = nil
         if fatal == nil { log.info("session ended") }
@@ -159,6 +161,10 @@ actor SyncEngine {
         reorder[id] = record
         completed += 1
         stats.peakReorderBuffer = max(stats.peakReorderBuffer, reorder.count)
+        // While the device has more to send, let a few records share one fsync. Half the
+        // window leaves it free to keep sending meanwhile.
+        let held = UInt32(reorder.count)
+        if held < window / 2, expected + held < next { return }
         await commit()
 
         // Everything but `expected` has arrived, so the device is stuck on its window.
@@ -167,33 +173,39 @@ actor SyncEngine {
         }
     }
 
-    /// Persists everything contiguous from `expected`, then sends one cumulative ACK. The
-    /// device no longer has anything below `oldest`, so ids there that never arrived are lost.
+    /// Persists everything contiguous from `expected` in one write, then sends one cumulative
+    /// ACK. The device no longer has anything below `oldest`, so ids there that never arrived
+    /// are lost.
     private func commit(lostBelow oldest: UInt32 = 0) async {
-        let first = expected
-        do {
-            while true {
-                if let record = reorder.removeValue(forKey: expected) {
-                    try journal.append(record)
-                    expected &+= 1
-                } else if expected < oldest {
-                    let lost = expected...(min(reorder.keys.min() ?? oldest, oldest) - 1)
-                    try journal.appendGap(lost)
-                    log.warning("records overwritten on device",
-                                ["from": "\(lost.lowerBound)", "to": "\(lost.upperBound)"])
-                    emit(.recordsLost(lost))
-                    expected = lost.upperBound + 1
-                } else {
-                    break
-                }
+        var batch: [RecordJournal.Entry] = []
+        var end = expected
+        while true {
+            if let record = reorder.removeValue(forKey: end) {
+                batch.append(.record(record))
+                end &+= 1
+            } else if end < oldest {
+                let lost = end...(min(reorder.keys.min() ?? oldest, oldest) - 1)
+                batch.append(.gap(lost))
+                end = lost.upperBound + 1
+            } else {
+                break
             }
-        } catch {
-            log.error("journal write failed")
-            fatal = .storageFailure("journal write failed")
-            return
         }
 
-        if expected != first {
+        if !batch.isEmpty {
+            do {
+                try journal.append(batch)
+            } catch {
+                log.error("journal write failed")
+                fatal = .storageFailure("journal write failed")
+                return
+            }
+            expected = end
+            for case .gap(let lost) in batch {
+                log.warning("records overwritten on device",
+                            ["from": "\(lost.lowerBound)", "to": "\(lost.upperBound)"])
+                emit(.recordsLost(lost))
+            }
             reassembler.discard(below: expected)
             await send(.ack(through: expected - 1))
         }
@@ -217,6 +229,9 @@ actor SyncEngine {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: interval)
             if Task.isCancelled { return }
+            // A batch that stopped growing is stored now, so it can't pass for a stall.
+            await commit()
+            if fatal != nil { return await conn.close() }
             defer { seen = (expected, inbound) }
 
             if expected != seen.expected {

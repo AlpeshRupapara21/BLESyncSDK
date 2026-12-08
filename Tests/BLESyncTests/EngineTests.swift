@@ -39,6 +39,47 @@ final class EngineTests: SyncTestCase {
         XCTAssertEqual(try gapsOnDisk(), [1...1])
     }
 
+    func testABurstOfRecordsSharesFsyncs() async throws {
+        let journal = try RecordJournal(directory: directory)
+        let (engine, _) = try engine(journal)
+        let link = ScriptedLink()
+        link.deliver(status(oldest: 1, next: 51))
+        for id: UInt32 in 1...50 { link.deliver(record(id)) }
+        link.finish()
+
+        _ = await engine.run(link)
+
+        XCTAssertIDs(onDisk(), [1...50])
+        XCTAssertLessThan(journal.syncCount, 50)
+        XCTAssertEqual(link.sent.last, .ack(through: 50))
+    }
+
+    func testAPartBatchIsStoredWhenTheLinkDrops() async throws {
+        let (engine, _) = try engine()
+        let link = ScriptedLink()
+        link.deliver(status(oldest: 1, next: 100))
+        for id: UInt32 in 1...3 { link.deliver(record(id)) }
+        link.finish()
+
+        _ = await engine.run(link)
+
+        XCTAssertIDs(onDisk(), [1...3])
+    }
+
+    func testAPartBatchIsStoredWhenTheDeviceGoesQuiet() async throws {
+        let (engine, _) = try engine(stallTimeout: 0.05)
+        let link = ScriptedLink()
+        link.deliver(status(oldest: 1, next: 100))
+        for id: UInt32 in 1...3 { link.deliver(record(id)) }
+        let session = Task { await engine.run(link) }
+
+        try await eventually("ACK for the part batch") { link.sent.contains(.ack(through: 3)) }
+
+        XCTAssertIDs(onDisk(), [1...3])
+        link.finish()
+        _ = await session.value
+    }
+
     func testBackoffKeepsGrowingWhenTheLinkDropsRightAfterEveryStatus() async throws {
         var configuration = configuration()
         configuration.reconnect.initialDelay = 1
@@ -58,14 +99,14 @@ final class EngineTests: SyncTestCase {
         XCTAssertEqual(delays.all, [1, 2, 4, 8, 16])
     }
 
-    private func engine() throws -> (SyncEngine, Events) {
+    private func engine(_ journal: RecordJournal? = nil, stallTimeout: TimeInterval = 60) throws -> (SyncEngine, Events) {
         var configuration = configuration()
-        configuration.stallTimeout = 60
+        configuration.stallTimeout = stallTimeout
         var sink: AsyncStream<SyncEvent>.Continuation!
         let stream = AsyncStream<SyncEvent> { sink = $0 }
         let output = sink!
         let engine = SyncEngine(
-            journal: try RecordJournal(directory: directory), config: configuration, log: Log(handler: nil)
+            journal: try journal ?? RecordJournal(directory: directory), config: configuration, log: Log(handler: nil)
         ) { output.yield($0) }
         return (engine, Events(stream))
     }

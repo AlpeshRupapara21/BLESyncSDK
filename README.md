@@ -106,7 +106,7 @@ Keep a reference to the client. Releasing it cancels the sync and ends `records(
              |                              |
         SyncEngine ----> Reassembler        |
              |   \-----> RecordJournal <----+
-             |           (append, fsync)
+             |           (append, one fsync per batch)
              v
         BLETransport (package protocol)
           ^                    ^
@@ -154,6 +154,7 @@ On START the device replies with STATUS, then streams from `max(from, oldest)` w
 - **Window.** The device keeps at most `window` (default 16) records in flight.
 - **Reorder buffer.** Records ahead of the cursor, within the window, are held until the gap fills. They are kept across reconnects.
 - **Cumulative ACK.** After storing a contiguous run, one `ACK(last)` is sent. A resent record below the cursor repeats the ACK, which covers a lost ACK.
+- **Batching.** While the device has more to send, the phone holds up to half a window of records, then stores them together. A smaller batch is stored when it completes what the device reported, when the link drops, or after one `stallTimeout`. Records produced while already caught up are stored one at a time. Firmware that keeps fewer than `window / 2` records in flight would wait a `stallTimeout` per batch, so lower `window` to match it.
 - **Go-back-N.** To recover, the phone sends `START(cursor)` and the device rewinds. This happens on a CRC failure, when everything in the window except the next record has arrived, or on a stall.
 - **Stall watchdog.** No progress for `stallTimeout` (3 s) triggers a resend. A resend that delivers no record doubles the wait before the next one, up to 4 timeouts, so a slow link is not rewound over and over. After `maxStallRetries` (4) the link is dropped, about 45 s when nothing arrives. While caught up it re-sends START every 5 timeouts, in case a live record was lost.
 - **Backoff.** Reconnect delay doubles from 0.5 s to 30 s with 20% jitter. It resets only after a session that stored a record or a gap marker, so a link that connects and drops keeps backing off. This also applies when the device has nothing new. `maxAttempts` is unlimited by default; if you set it, such sessions count toward it.
@@ -164,9 +165,10 @@ STATUS carries no checksum and some reactions to it cannot be undone. A reboot, 
 
 `records.journal` is append-only. Each entry is `length:u32 crc32:u32 body`, where the body is a record or a gap marker.
 
-- A record is written and fsync'd before it is ACKed.
-- If the app dies mid-write, the next open finds the short or corrupt tail and truncates it. That record was never ACKed, so the device sends it again. A read error fails the open instead of truncating.
-- A failed write stops the sync with `.failed(.storageFailure)`. Nothing past it is ACKed.
+- Records are written and fsync'd before they are ACKed.
+- A batch is one write and one fsync, followed by one ACK.
+- If the app dies mid-write, the next open keeps the whole entries and truncates the short or corrupt tail. Nothing in that batch was ACKed, so the device sends the missing records again. A read error fails the open instead of truncating.
+- A failed write stops the sync with `.failed(.storageFailure)`. Nothing in it is ACKed. The next write cuts the file back to the committed end first.
 - On iOS the file uses `completeUntilFirstUserAuthentication`, so background sync can write while the phone is locked.
 
 ## Loss detection
@@ -214,7 +216,7 @@ Test numbers are listed under the table.
 | Acknowledgements | `SyncEngine.commit` | 2, 3 |
 | Resume after disconnect | `SyncEngine.run`, journal cursor | 4, 8, 14 |
 | Record id, boot id, timestamp, type, payload, CRC | `SyncRecord` | 1, U2 |
-| Persist before ACK | `SyncEngine.commit`, `RecordJournal.write` | 3, 7 |
+| Persist before ACK | `SyncEngine.commit`, `RecordJournal.append` | 3, 7 |
 | No duplicate, missing or out-of-order records | `SyncEngine` cursor and reorder buffer | 1, 2, 4, 12 |
 | Report records lost to buffer overwrite | `SyncEngine.commit`, gap marker, `lostRanges()` | 5, 6, U8 |
 | Records as an `AsyncSequence` | `SyncedRecords` | 1, 9 |
@@ -255,23 +257,23 @@ Integration tests:
 17. `testLinkSlowerThanTheStallTimeoutStillMakesProgress`
 18. `testBackoffKeepsGrowingWhenTheLinkDropsRightAfterEveryStatus`
 
-Unit tests: U1 CRC reference vector, U2 record round trip and rejection, U3 malformed input, U4 reassembler, U5 20,000-iteration fuzz, U6 backoff, U7 journal, U8 engine fed an exact packet sequence (held records survive an overwrite).
+Unit tests: U1 CRC reference vector, U2 record round trip and rejection, U3 malformed input, U4 reassembler, U5 20,000-iteration fuzz, U6 backoff, U7 journal, U8 engine fed an exact packet sequence (held records survive an overwrite, a burst shares fsyncs, a part batch is still stored).
 
 ## Test results
 
 From `swift test` on an Apple silicon Mac, Swift 6.3.3, Xcode 26.6 (package built in Swift 5 mode):
 
 ```
-Executed 43 tests, with 0 failures (0 unexpected) in 21.375 (21.390) seconds
+Executed 47 tests, with 0 failures (0 unexpected) in 18.091 (18.107) seconds
 ```
 
 | Suite | Tests | Failures | Time |
 | --- | --- | --- | --- |
-| EngineTests | 3 | 0 | 0.009 s |
-| FailureTests | 13 | 0 | 7.315 s |
-| JournalTests | 7 | 0 | 0.055 s |
-| ProtocolTests | 9 | 0 | 0.365 s |
-| SyncTests | 11 | 0 | 13.632 s |
+| EngineTests | 6 | 0 | 0.074 s |
+| FailureTests | 13 | 0 | 7.656 s |
+| JournalTests | 8 | 0 | 0.053 s |
+| ProtocolTests | 9 | 0 | 0.369 s |
+| SyncTests | 11 | 0 | 9.939 s |
 
 Also checked: five consecutive runs green, `swift test --sanitize=thread` with no reports, `swift build` with no warnings, and the iOS device build.
 
@@ -280,8 +282,8 @@ Also checked: five consecutive runs green, `swift test --sanitize=thread` with n
 ```
 synced             300
 lost               none
-duplicates dropped 216
-elapsed            3.47 s
+duplicates dropped 188
+elapsed            3.12 s
 ```
 
 The duplicate count and timing vary a little between runs, since resends depend on the clock.
@@ -290,18 +292,18 @@ The duplicate count and timing vary a little between runs, since resends depend 
 
 | Target | Lines | Without blanks and comments |
 | --- | --- | --- |
-| `BLESync` | 1,436 | 1,100 |
+| `BLESync` | 1,454 | 1,112 |
 | `BLESyncSimulator` | 326 | 265 |
 | `blesync-demo` | 104 | 90 |
-| Tests | 1,019 | 857 |
+| Tests | 1,080 | 904 |
 
-The `BLESync` release object files total 1,322,336 bytes on arm64 macOS, 155,032 of it machine code.
+The `BLESync` release object files total 1,321,760 bytes on arm64 macOS, 153,728 of it machine code.
 
 ## Limitations and future work
 
 - The CoreBluetooth transport compiles for iOS and macOS but has not been run against hardware.
 - STATUS has no checksum. Requiring two matching reports makes a bad one very unlikely to matter, not impossible. A protocol revision should add a CRC.
-- `fsync` protects against app crashes, not against sudden power loss. `F_FULLFSYNC` would, at a high cost per record.
+- `fsync` protects against app crashes, not against sudden power loss. `F_FULLFSYNC` would, at a high cost per write.
 - Damage in the middle of the journal truncates everything after it.
 - The journal grows without limit. It needs compaction once the app confirms it has consumed records.
 - Opening the journal scans the whole file.

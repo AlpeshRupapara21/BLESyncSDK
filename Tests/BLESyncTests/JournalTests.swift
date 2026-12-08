@@ -35,6 +35,21 @@ final class JournalTests: SyncTestCase {
         }
     }
 
+    func testBytesLeftByAFailedWriteDoNotResurface() throws {
+        let journal = try RecordJournal(directory: directory)
+        try journal.append(record(1))
+        // A batch that failed part way can leave whole entries past the committed end.
+        let entry = try Data(contentsOf: file)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: entry + entry)
+        try handle.close()
+
+        try journal.append(record(2))
+
+        XCTAssertIDs(onDisk(), [1...2])
+    }
+
     func testGapMarkerSurvivesReopen() throws {
         let journal = try RecordJournal(directory: directory)
         try journal.append(record(1))

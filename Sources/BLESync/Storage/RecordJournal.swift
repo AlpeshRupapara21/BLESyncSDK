@@ -27,6 +27,7 @@ final class RecordJournal: @unchecked Sendable {
     private var crashAfterBytes: Int?
 
     private(set) var recoveredTornBytes: UInt64 = 0
+    private(set) var syncCount = 0
 
     init(directory: URL) throws {
         let files = FileManager.default
@@ -68,14 +69,46 @@ final class RecordJournal: @unchecked Sendable {
     var lastBootID: UInt32? { lock.sync { bootID } }
     var committedSize: UInt64 { lock.sync { size } }
 
-    /// Durably appends the record. When this returns, the record survives a crash.
-    func append(_ record: SyncRecord) throws {
-        try write(.record(record), payload: Data([1]) + RecordCodec.encode(record))
-    }
+    /// Durably appends the entries with one fsync. When this returns, they survive a crash.
+    func append(_ entries: [Entry]) throws {
+        var bytes = Data()
+        for entry in entries {
+            let payload = switch entry {
+            case .record(let record): Data([1]) + RecordCodec.encode(record)
+            // A gap is remembered so the same loss isn't reported again after a restart.
+            case .gap(let range): Data(tag: 2, range.lowerBound, range.upperBound)
+            }
+            bytes.appendLE(UInt32(payload.count))
+            bytes.appendLE(CRC32.checksum(payload))
+            bytes.append(payload)
+        }
 
-    /// Remembers that a range of ids is gone for good, so it isn't reported again after a restart.
-    func appendGap(_ range: ClosedRange<UInt32>) throws {
-        try write(.gap(range), payload: Data(tag: 2, range.lowerBound, range.upperBound))
+        // If the app dies mid-batch, the scan on open keeps the intact prefix and cuts the torn
+        // tail. None of the batch was ACKed, so the device resends what is missing and anything
+        // already stored is dropped as a duplicate.
+        let woken = try lock.sync { () -> [Waiter]? in
+            guard let handle else { throw JournalClosed() }
+            // Cut back to the committed end first. A failed batch can leave whole entries behind,
+            // and a shorter write over them would not hide the rest.
+            try handle.truncate(atOffset: size)
+            if let torn = crashAfterBytes {
+                crashAfterBytes = nil
+                try handle.write(contentsOf: bytes.prefix(torn))
+                try handle.synchronize()
+                return nil
+            }
+            try handle.write(contentsOf: bytes)
+            try handle.synchronize()
+            syncCount += 1
+            size += UInt64(bytes.count)
+            entries.forEach(apply)
+            return takeWaiters()
+        }
+        guard let woken else {
+            close()
+            throw JournalClosed()
+        }
+        woken.forEach { $0.resume(returning: true) }
     }
 
     func close() {
@@ -119,36 +152,6 @@ final class RecordJournal: @unchecked Sendable {
             let waiter = lock.sync { waiters.removeValue(forKey: id) }
             waiter?.resume(returning: false)
         }
-    }
-
-    private func write(_ entry: Entry, payload: Data) throws {
-        var bytes = Data()
-        bytes.appendLE(UInt32(payload.count))
-        bytes.appendLE(CRC32.checksum(payload))
-        bytes.append(payload)
-
-        let woken = try lock.sync { () -> [Waiter]? in
-            guard let handle else { throw JournalClosed() }
-            // Always write at the committed end, so a previously failed partial write gets
-            // overwritten instead of corrupting the log.
-            try handle.seek(toOffset: size)
-            if let torn = crashAfterBytes {
-                crashAfterBytes = nil
-                try handle.write(contentsOf: bytes.prefix(torn))
-                try handle.synchronize()
-                return nil
-            }
-            try handle.write(contentsOf: bytes)
-            try handle.synchronize()
-            size += UInt64(bytes.count)
-            apply(entry)
-            return takeWaiters()
-        }
-        guard let woken else {
-            close()
-            throw JournalClosed()
-        }
-        woken.forEach { $0.resume(returning: true) }
     }
 
     /// Call with the lock held, resume after releasing it: the cancellation handler takes the
